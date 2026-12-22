@@ -1,0 +1,319 @@
+diff --git a/netd/BpfHandler.cpp b/netd/BpfHandler.cpp
+index 6ae26c3..544434b 100644
+--- a/netd/BpfHandler.cpp
++++ b/netd/BpfHandler.cpp
+@@ -21,6 +21,7 @@
+ #include <linux/bpf.h>
+ 
+ #include <android-base/unique_fd.h>
++#include <bpf/BpfUtils.h>
+ #include <bpf/WaitForProgsLoaded.h>
+ #include <log/log.h>
+ #include <netdutils/UidConstants.h>
+@@ -94,6 +95,10 @@ BpfHandler::BpfHandler(uint32_t perUidLimit, uint32_t totalLimit)
+     : mPerUidStatsEntriesLimit(perUidLimit), mTotalUidStatsEntriesLimit(totalLimit) {}
+ 
+ Status BpfHandler::init(const char* cg2_path) {
++    if (!android::bpf::isBpfSupported()) {
++        ALOGW("Kernel < 4.9 lacks eBPF; skipping BpfHandler init");
++        return netdutils::status::ok;
++    }
+     // Make sure BPF programs are loaded before doing anything
+     android::bpf::waitForProgsLoaded();
+     ALOGI("BPF programs are loaded");
+@@ -127,6 +132,9 @@ bool BpfHandler::hasUpdateDeviceStatsPermission(uid_t uid) {
+ }
+ 
+ int BpfHandler::tagSocket(int sockFd, uint32_t tag, uid_t chargeUid, uid_t realUid) {
++    if (!android::bpf::isBpfSupported()) {
++        return 0;
++    }
+     std::lock_guard guard(mMutex);
+     if (chargeUid != realUid && !hasUpdateDeviceStatsPermission(realUid)) {
+         return -EPERM;
+@@ -235,6 +243,9 @@ int BpfHandler::tagSocket(int sockFd, uint32_t tag, uid_t chargeUid, uid_t realU
+ }
+ 
+ int BpfHandler::untagSocket(int sockFd) {
++    if (!android::bpf::isBpfSupported()) {
++        return 0;
++    }
+     std::lock_guard guard(mMutex);
+     uint64_t sock_cookie = getSocketCookie(sockFd);
+ 
+diff --git a/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp b/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
+index 9ebef4d..7f45f33 100644
+--- a/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
++++ b/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
+@@ -26,6 +26,7 @@
+ #include "android-base/strings.h"
+ #include "android-base/unique_fd.h"
+ #include "bpf/BpfMap.h"
++#include "bpf/BpfUtils.h"
+ #include "bpf_shared.h"
+ #include "netdbpf/BpfNetworkStats.h"
+ 
+@@ -58,6 +59,7 @@ int bpfGetUidStatsInternal(uid_t uid, Stats* stats,
+ }
+ 
+ int bpfGetUidStats(uid_t uid, Stats* stats) {
++    if (!isBpfSupported()) return -EOPNOTSUPP;
+     BpfMapRO<uint32_t, StatsValue> appUidStatsMap(APP_UID_STATS_MAP_PATH);
+ 
+     if (!appUidStatsMap.isValid()) {
+@@ -100,6 +102,7 @@ int bpfGetIfaceStatsInternal(const char* iface, Stats* stats,
+ }
+ 
+ int bpfGetIfaceStats(const char* iface, Stats* stats) {
++    if (!isBpfSupported()) return -EOPNOTSUPP;
+     BpfMapRO<uint32_t, StatsValue> ifaceStatsMap(IFACE_STATS_MAP_PATH);
+     int ret;
+     if (!ifaceStatsMap.isValid()) {
+@@ -186,6 +189,7 @@ int parseBpfNetworkStatsDetailInternal(std::vector<stats_line>* lines,
+ int parseBpfNetworkStatsDetail(std::vector<stats_line>* lines,
+                                const std::vector<std::string>& limitIfaces, int limitTag,
+                                int limitUid) {
++    if (!isBpfSupported()) return -EOPNOTSUPP;
+     BpfMapRO<uint32_t, IfaceValue> ifaceIndexNameMap(IFACE_INDEX_NAME_MAP_PATH);
+     if (!ifaceIndexNameMap.isValid()) {
+         int ret = -errno;
+@@ -262,6 +266,7 @@ int parseBpfNetworkStatsDevInternal(std::vector<stats_line>* lines,
+ }
+ 
+ int parseBpfNetworkStatsDev(std::vector<stats_line>* lines) {
++    if (!isBpfSupported()) return -EOPNOTSUPP;
+     int ret = 0;
+     BpfMapRO<uint32_t, IfaceValue> ifaceIndexNameMap(IFACE_INDEX_NAME_MAP_PATH);
+     if (!ifaceIndexNameMap.isValid()) {
+diff --git a/service-t/src/com/android/server/net/NetworkStatsFactory.java b/service-t/src/com/android/server/net/NetworkStatsFactory.java
+index 3b93f1a..6c20cf7 100644
+--- a/service-t/src/com/android/server/net/NetworkStatsFactory.java
++++ b/service-t/src/com/android/server/net/NetworkStatsFactory.java
+@@ -164,7 +164,7 @@ public class NetworkStatsFactory {
+     }
+ 
+     public NetworkStatsFactory(@NonNull Context ctx) {
+-        this(ctx, new File("/proc/"), true);
++        this(ctx, new File("/proc/"), new File("/sys/fs/bpf/netd_shared/map_netd_stats_map_A").exists());
+     }
+ 
+     @VisibleForTesting
+diff --git a/service-t/src/com/android/server/net/NetworkStatsService.java b/service-t/src/com/android/server/net/NetworkStatsService.java
+index 4f0f341..0300175 100644
+--- a/service-t/src/com/android/server/net/NetworkStatsService.java
++++ b/service-t/src/com/android/server/net/NetworkStatsService.java
+@@ -1709,7 +1709,6 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+ 
+     private void setKernelCounterSet(int uid, int set) {
+         if (mUidCounterSetMap == null) {
+-            Log.wtf(TAG, "Fail to set UidCounterSet: Null bpf map");
+             return;
+         }
+ 
+@@ -2401,6 +2400,7 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+ 
+     private <K extends StatsMapKey, V extends StatsMapValue> void deleteStatsMapTagData(
+             IBpfMap<K, V> statsMap, int uid) {
++        if (statsMap == null) return;
+         try {
+             statsMap.forEach((key, value) -> {
+                 if (key.uid == uid) {
+@@ -2421,39 +2421,45 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+      * @param uid
+      */
+     private void deleteKernelTagData(int uid) {
+-        try {
+-            mCookieTagMap.forEach((key, value) -> {
+-                // If SkDestroyListener deletes the socket tag while this code is running,
+-                // forEach will either restart iteration from the beginning or return null,
+-                // depending on when the deletion happens.
+-                // If it returns null, continue iteration to delete the data and in fact it would
+-                // just iterate from first key because BpfMap#getNextKey would return first key
+-                // if the current key is not exist.
+-                if (value != null && value.uid == uid) {
+-                    try {
+-                        mCookieTagMap.deleteEntry(key);
+-                    } catch (ErrnoException e) {
+-                        logErrorIfNotErrNoent(e, "Failed to delete data(cookie = " + key + ")");
++        if (mCookieTagMap != null) {
++            try {
++                mCookieTagMap.forEach((key, value) -> {
++                    // If SkDestroyListener deletes the socket tag while this code is running,
++                    // forEach will either restart iteration from the beginning or return null,
++                    // depending on when the deletion happens.
++                    // If it returns null, continue iteration to delete the data and in fact it would
++                    // just iterate from first key because BpfMap#getNextKey would return first key
++                    // if the current key is not exist.
++                    if (value != null && value.uid == uid) {
++                        try {
++                            mCookieTagMap.deleteEntry(key);
++                        } catch (ErrnoException e) {
++                            logErrorIfNotErrNoent(e, "Failed to delete data(cookie = " + key + ")");
++                        }
+                     }
+-                }
+-            });
+-        } catch (ErrnoException e) {
+-            Log.e(TAG, "Failed to delete tag data from cookie tag map", e);
++                });
++            } catch (ErrnoException e) {
++                Log.e(TAG, "Failed to delete tag data from cookie tag map", e);
++            }
+         }
+ 
+         deleteStatsMapTagData(mStatsMapA, uid);
+         deleteStatsMapTagData(mStatsMapB, uid);
+ 
+-        try {
+-            mUidCounterSetMap.deleteEntry(new U32(uid));
+-        } catch (ErrnoException e) {
+-            logErrorIfNotErrNoent(e, "Failed to delete tag data from uid counter set map");
++        if (mUidCounterSetMap != null) {
++            try {
++                mUidCounterSetMap.deleteEntry(new U32(uid));
++            } catch (ErrnoException e) {
++                logErrorIfNotErrNoent(e, "Failed to delete tag data from uid counter set map");
++            }
+         }
+ 
+-        try {
+-            mAppUidStatsMap.deleteEntry(new UidStatsMapKey(uid));
+-        } catch (ErrnoException e) {
+-            logErrorIfNotErrNoent(e, "Failed to delete tag data from app uid stats map");
++        if (mAppUidStatsMap != null) {
++            try {
++                mAppUidStatsMap.deleteEntry(new UidStatsMapKey(uid));
++            } catch (ErrnoException e) {
++                logErrorIfNotErrNoent(e, "Failed to delete tag data from app uid stats map");
++            }
+         }
+     }
+ 
+diff --git a/service/native/TrafficController.cpp b/service/native/TrafficController.cpp
+index 4923b00..08752c1 100644
+--- a/service/native/TrafficController.cpp
++++ b/service/native/TrafficController.cpp
+@@ -195,6 +195,10 @@ Status TrafficController::initMaps() {
+ }
+ 
+ Status TrafficController::start() {
++    if (!mBpfEnabled) {
++        ALOGW("Kernel < 4.9 lacks eBPF; skipping TrafficController BPF setup");
++        return netdutils::status::ok;
++    }
+     RETURN_IF_NOT_OK(initMaps());
+ 
+     // Fetch the list of currently-existing interfaces. At this point NetlinkHandler is
+@@ -245,6 +249,7 @@ Status TrafficController::start() {
+ }
+ 
+ int TrafficController::addInterface(const char* name, uint32_t ifaceIndex) {
++    if (!mBpfEnabled) return 0;
+     IfaceValue iface;
+     if (ifaceIndex == 0) {
+         ALOGE("Unknown interface %s(%d)", name, ifaceIndex);
+@@ -262,6 +267,7 @@ int TrafficController::addInterface(const char* name, uint32_t ifaceIndex) {
+ 
+ Status TrafficController::updateOwnerMapEntry(UidOwnerMatchType match, uid_t uid, FirewallRule rule,
+                                               FirewallType type) {
++    if (!mBpfEnabled) return netdutils::status::ok;
+     std::lock_guard guard(mMutex);
+     if ((rule == ALLOW && type == ALLOWLIST) || (rule == DENY && type == DENYLIST)) {
+         RETURN_IF_NOT_OK(addRule(uid, match));
+@@ -315,6 +321,7 @@ Status TrafficController::addRule(uint32_t uid, UidOwnerMatchType match, uint32_
+ 
+ Status TrafficController::updateUidOwnerMap(const uint32_t uid,
+                                             UidOwnerMatchType matchType, IptOp op) {
++    if (!mBpfEnabled) return netdutils::status::ok;
+     std::lock_guard guard(mMutex);
+     if (op == IptOpDelete) {
+         RETURN_IF_NOT_OK(removeRule(uid, matchType));
+@@ -399,6 +406,7 @@ int TrafficController::changeUidOwnerRule(ChildChain chain, uid_t uid, FirewallR
+ 
+ Status TrafficController::replaceRulesInMap(const UidOwnerMatchType match,
+                                             const std::vector<int32_t>& uids) {
++    if (!mBpfEnabled) return netdutils::status::ok;
+     std::lock_guard guard(mMutex);
+     std::set<int32_t> uidSet(uids.begin(), uids.end());
+     std::vector<uint32_t> uidsToDelete;
+@@ -423,6 +431,7 @@ Status TrafficController::replaceRulesInMap(const UidOwnerMatchType match,
+ 
+ Status TrafficController::addUidInterfaceRules(const int iif,
+                                                const std::vector<int32_t>& uidsToAdd) {
++    if (!mBpfEnabled) return netdutils::status::ok;
+     std::lock_guard guard(mMutex);
+ 
+     for (auto uid : uidsToAdd) {
+@@ -435,6 +444,7 @@ Status TrafficController::addUidInterfaceRules(const int iif,
+ }
+ 
+ Status TrafficController::removeUidInterfaceRules(const std::vector<int32_t>& uidsToDelete) {
++    if (!mBpfEnabled) return netdutils::status::ok;
+     std::lock_guard guard(mMutex);
+ 
+     for (auto uid : uidsToDelete) {
+@@ -448,6 +458,7 @@ Status TrafficController::removeUidInterfaceRules(const std::vector<int32_t>& ui
+ 
+ int TrafficController::replaceUidOwnerMap(const std::string& name, bool isAllowlist __unused,
+                                           const std::vector<int32_t>& uids) {
++    if (!mBpfEnabled) return 0;
+     // FirewallRule rule = isAllowlist ? ALLOW : DENY;
+     // FirewallType type = isAllowlist ? ALLOWLIST : DENYLIST;
+     Status res;
+@@ -479,6 +490,7 @@ int TrafficController::replaceUidOwnerMap(const std::string& name, bool isAllowl
+ }
+ 
+ int TrafficController::toggleUidOwnerMap(ChildChain chain, bool enable) {
++    if (!mBpfEnabled) return 0;
+     std::lock_guard guard(mMutex);
+     uint32_t key = UID_RULES_CONFIGURATION_KEY;
+     auto oldConfigure = mConfigurationMap.readValue(key);
+@@ -528,6 +540,7 @@ int TrafficController::toggleUidOwnerMap(ChildChain chain, bool enable) {
+ }
+ 
+ Status TrafficController::swapActiveStatsMap() {
++    if (!mBpfEnabled) return netdutils::status::ok;
+     std::lock_guard guard(mMutex);
+ 
+     uint32_t key = CURRENT_STATS_MAP_CONFIGURATION_KEY;
+@@ -566,6 +579,7 @@ Status TrafficController::swapActiveStatsMap() {
+ }
+ 
+ void TrafficController::setPermissionForUids(int permission, const std::vector<uid_t>& uids) {
++    if (!mBpfEnabled) return;
+     std::lock_guard guard(mMutex);
+     if (permission == INetd::PERMISSION_UNINSTALLED) {
+         for (uid_t uid : uids) {
+@@ -645,6 +659,11 @@ void TrafficController::dump(int fd, bool verbose) {
+ 
+     ScopedIndent indentPreBpfModule(dw);
+ 
++    dw.println("BPF module status: %s", mBpfEnabled ? "enabled" : "disabled");
++    if (!mBpfEnabled) {
++        return;
++    }
++
+     dw.blankline();
+     dw.println("mCookieTagMap status: %s",
+                getMapStatus(mCookieTagMap.getMap(), COOKIE_TAG_MAP_PATH).c_str());
+diff --git a/service/native/include/TrafficController.h b/service/native/include/TrafficController.h
+index c019ce7..30cd613 100644
+--- a/service/native/include/TrafficController.h
++++ b/service/native/include/TrafficController.h
+@@ -21,6 +21,7 @@
+ 
+ #include "android-base/thread_annotations.h"
+ #include "bpf/BpfMap.h"
++#include "bpf/BpfUtils.h"
+ #include "bpf_shared.h"
+ #include "netdutils/DumpWriter.h"
+ #include "netdutils/NetlinkListener.h"
+@@ -179,6 +180,8 @@ class TrafficController {
+ 
+     std::mutex mMutex;
+ 
++    const bool mBpfEnabled = android::bpf::isBpfSupported();
++
+     netdutils::Status initMaps() EXCLUDES(mMutex);
+ 
+     // Keep track of uids that have permission UPDATE_DEVICE_STATS so we don't

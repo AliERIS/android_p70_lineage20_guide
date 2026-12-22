@@ -1,0 +1,74 @@
+diff --git a/common/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java b/common/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
+index f7b0d02..923cf07 100644
+--- a/common/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
++++ b/common/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
+@@ -110,14 +110,14 @@ public class RtNetlinkAddressMessage extends NetlinkMessage {
+ 
+         // The first 8 bits of flags are in the ifaddrmsg.
+         addrMsg.mFlags = addrMsg.mIfaddrmsg.flags;
+-        // IFA_FLAGS. All the flags are in the IF_FLAGS attribute. This should always be present,
+-        // and will overwrite the flags set above.
++        // IFA_FLAGS. Present on Linux >= 3.14; when present, overwrite the 8-bit flags above.
+         byteBuffer.position(baseOffset);
+         nlAttr = StructNlAttr.findNextAttrOfType(IFA_FLAGS, byteBuffer);
+-        if (nlAttr == null) return null;
+-        final Integer value = nlAttr.getValueAsInteger();
+-        if (value == null) return null;
+-        addrMsg.mFlags = value;
++        if (nlAttr != null) {
++            final Integer value = nlAttr.getValueAsInteger();
++            if (value == null) return null;
++            addrMsg.mFlags = value;
++        }
+ 
+         return addrMsg;
+     }
+diff --git a/common/native/bpf_headers/include/bpf/BpfMap.h b/common/native/bpf_headers/include/bpf/BpfMap.h
+index 2bee2ee..27466b6 100644
+--- a/common/native/bpf_headers/include/bpf/BpfMap.h
++++ b/common/native/bpf_headers/include/bpf/BpfMap.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <errno.h>
+ #include <linux/bpf.h>
+ 
+ #include <android-base/result.h>
+@@ -49,6 +50,10 @@ class BpfMap {
+   protected:
+     // flag must be within BPF_OBJ_FLAG_MASK, ie. 0, BPF_F_RDONLY, BPF_F_WRONLY
+     BpfMap<Key, Value>(const char* pathname, uint32_t flags) {
++        if (!isBpfSupported()) {
++            errno = EOPNOTSUPP;
++            return;
++        }
+         mMapFd.reset(mapRetrieve(pathname, flags));
+         if (mMapFd < 0) abort();
+         if (isAtLeastKernelVersion(4, 14, 0)) {
+@@ -61,6 +66,10 @@ class BpfMap {
+     explicit BpfMap<Key, Value>(const char* pathname) : BpfMap<Key, Value>(pathname, 0) {}
+ 
+     BpfMap<Key, Value>(bpf_map_type map_type, uint32_t max_entries, uint32_t map_flags = 0) {
++        if (!isBpfSupported()) {
++            errno = EOPNOTSUPP;
++            return;
++        }
+         mMapFd.reset(createMap(map_type, sizeof(Key), sizeof(Value), max_entries, map_flags));
+         if (mMapFd < 0) abort();
+     }
+diff --git a/common/native/bpf_headers/include/bpf/BpfUtils.h b/common/native/bpf_headers/include/bpf/BpfUtils.h
+index 7801c3e..1e33c17 100644
+--- a/common/native/bpf_headers/include/bpf/BpfUtils.h
++++ b/common/native/bpf_headers/include/bpf/BpfUtils.h
+@@ -117,6 +117,10 @@ static inline bool isAtLeastKernelVersion(unsigned major, unsigned minor, unsign
+     return kernelVersion() >= KVER(major, minor, sub);
+ }
+ 
++static inline bool isBpfSupported() {
++    return isAtLeastKernelVersion(4, 9, 0);
++}
++
+ #define SKIP_IF_BPF_SUPPORTED                              \
+     do {                                                   \
+         if (android::bpf::isAtLeastKernelVersion(4, 9, 0)) \

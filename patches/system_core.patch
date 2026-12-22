@@ -1,0 +1,1231 @@
+diff --git a/fs_mgr/fs_mgr.cpp b/fs_mgr/fs_mgr.cpp
+index f1ec0bb..5b62769 100644
+--- a/fs_mgr/fs_mgr.cpp
++++ b/fs_mgr/fs_mgr.cpp
+@@ -2344,3 +2344,61 @@ bool fs_mgr_load_verity_state(int* mode) {
+ 
+     return true;
+ }
++
++struct legacy_fstab_rec {
++    char* blk_device;
++    char* mount_point;
++    char* fs_type;
++};
++
++struct legacy_fstab {
++    int num_entries;
++    struct legacy_fstab_rec* recs;
++    char* fstab_filename;
++};
++
++extern "C" struct legacy_fstab* fs_mgr_read_fstab(const char* fstab_path) {
++    if (!fstab_path) return nullptr;
++    android::fs_mgr::Fstab vec;
++    if (!android::fs_mgr::ReadFstabFromFile(fstab_path, &vec)) {
++        return nullptr;
++    }
++    auto* out = static_cast<legacy_fstab*>(calloc(1, sizeof(legacy_fstab)));
++    if (!out) return nullptr;
++    out->num_entries = static_cast<int>(vec.size());
++    out->recs = static_cast<legacy_fstab_rec*>(calloc(vec.size(), sizeof(legacy_fstab_rec)));
++    if (!out->recs) {
++        free(out);
++        return nullptr;
++    }
++    out->fstab_filename = strdup(fstab_path);
++    for (size_t i = 0; i < vec.size(); ++i) {
++        out->recs[i].blk_device = strdup(vec[i].blk_device.c_str());
++        out->recs[i].mount_point = strdup(vec[i].mount_point.c_str());
++        out->recs[i].fs_type = strdup(vec[i].fs_type.c_str());
++    }
++    return out;
++}
++
++extern "C" struct legacy_fstab_rec* fs_mgr_get_entry_for_mount_point(struct legacy_fstab* fstab,
++                                                                     const char* path) {
++    if (!fstab || !path) return nullptr;
++    for (int i = 0; i < fstab->num_entries; ++i) {
++        if (fstab->recs[i].mount_point && strcmp(fstab->recs[i].mount_point, path) == 0) {
++            return &fstab->recs[i];
++        }
++    }
++    return nullptr;
++}
++
++extern "C" void fs_mgr_free_fstab(struct legacy_fstab* fstab) {
++    if (!fstab) return;
++    for (int i = 0; i < fstab->num_entries; ++i) {
++        free(fstab->recs[i].blk_device);
++        free(fstab->recs[i].mount_point);
++        free(fstab->recs[i].fs_type);
++    }
++    free(fstab->recs);
++    free(fstab->fstab_filename);
++    free(fstab);
++}
+diff --git a/gatekeeperd/Android.bp b/gatekeeperd/Android.bp
+index 0aedc58..060e019 100644
+--- a/gatekeeperd/Android.bp
++++ b/gatekeeperd/Android.bp
+@@ -25,6 +25,7 @@ cc_binary {
+         "-Wextra",
+         "-Werror",
+         "-Wunused",
++        "-DUSE_SOFT_GATEKEEPER",
+     ],
+     srcs: [
+         "gatekeeperd.cpp",
+diff --git a/gatekeeperd/gatekeeperd.cpp b/gatekeeperd/gatekeeperd.cpp
+index 8792c83..42a4fb4 100644
+--- a/gatekeeperd/gatekeeperd.cpp
++++ b/gatekeeperd/gatekeeperd.cpp
+@@ -66,7 +66,11 @@ class GateKeeperProxy : public BnGateKeeperService {
+   public:
+     GateKeeperProxy() {
+         clear_state_if_needed_done = false;
++#ifdef USE_SOFT_GATEKEEPER
++        hw_device = nullptr;
++#else
+         hw_device = IGatekeeper::getService();
++#endif
+         is_running_gsi = android::base::GetBoolProperty(android::gsi::kGsiBootedProp, false);
+ 
+         if (!hw_device) {
+diff --git a/healthd/healthd_mode_charger.cpp b/healthd/healthd_mode_charger.cpp
+index 282ffa2..db5e0a0 100644
+--- a/healthd/healthd_mode_charger.cpp
++++ b/healthd/healthd_mode_charger.cpp
+@@ -97,6 +97,8 @@ char* locale;
+ #define LOGW(x...) KLOG_WARNING("charger", x);
+ #define LOGV(x...) KLOG_DEBUG("charger", x);
+ 
++#define BRIGHTNESS_PATH "/sys/class/leds/lcd-backlight/brightness"
++
+ namespace android {
+ 
+ #if defined(__ANDROID_VNDK__)
+@@ -340,6 +342,7 @@ void Charger::UpdateScreenState(int64_t now) {
+ #if !defined(__ANDROID_VNDK__)
+         if (android::sysprop::ChargerProperties::disable_init_blank().value_or(false)) {
+             healthd_draw_->blank_screen(true, static_cast<int>(drm_));
++            base::WriteStringToFile("0", BRIGHTNESS_PATH);
+             screen_blanked_ = true;
+         }
+ #endif
+@@ -350,6 +353,7 @@ void Charger::UpdateScreenState(int64_t now) {
+         reset_animation(&batt_anim_);
+         next_screen_transition_ = -1;
+         healthd_draw_->blank_screen(true, static_cast<int>(drm_));
++        base::WriteStringToFile("0", BRIGHTNESS_PATH);
+         if (healthd_draw_->has_multiple_connectors()) {
+             BlankSecScreen();
+         }
+@@ -374,6 +378,7 @@ void Charger::UpdateScreenState(int64_t now) {
+ 
+     if (screen_blanked_) {
+         healthd_draw_->blank_screen(false, static_cast<int>(drm_));
++        base::WriteStringToFile("100", BRIGHTNESS_PATH);
+         screen_blanked_ = false;
+     }
+ 
+@@ -518,6 +523,7 @@ void Charger::ProcessKey(int code, int64_t now) {
+                    accordingly. */
+                 if (property_get_bool("ro.enable_boot_charger_mode", false)) {
+                     LOGW("[%" PRId64 "] booting from charger mode\n", now);
++                    base::WriteStringToFile("0", BRIGHTNESS_PATH);
+                     property_set("sys.boot_from_charger_mode", "1");
+                 } else {
+                     if (batt_anim_.cur_level >= boot_min_cap_) {
+diff --git a/init/init.cpp b/init/init.cpp
+index 29f643e..9d335c3 100644
+--- a/init/init.cpp
++++ b/init/init.cpp
+@@ -959,7 +959,8 @@ int SecondStageMain(int argc, char** argv) {
+     // Queue an action that waits for coldboot done so we know ueventd has set up all of /dev...
+     am.QueueBuiltinAction(wait_for_coldboot_done_action, "wait_for_coldboot_done");
+     // ... so that we can start queuing up actions that require stuff from /dev.
+-    am.QueueBuiltinAction(SetMmapRndBitsAction, "SetMmapRndBits");
++    // Kernel 3.10.108 lacks /proc/sys/vm/mmap_rnd_bits
++    // am.QueueBuiltinAction(SetMmapRndBitsAction, "SetMmapRndBits");
+     Keychords keychords;
+     am.QueueBuiltinAction(
+             [&epoll, &keychords](const BuiltinArguments& args) -> Result<void> {
+diff --git a/libcutils/Android.bp b/libcutils/Android.bp
+index c8bfb01..658aeec 100644
+--- a/libcutils/Android.bp
++++ b/libcutils/Android.bp
+@@ -161,6 +161,8 @@ cc_library {
+         "native_handle.cpp",
+         "properties.cpp",
+         "record_stream.cpp",
++        "strdup16to8.cpp",
++        "strdup8to16.cpp",
+         "strlcpy.c",
+         "threads.cpp",
+     ],
+@@ -204,11 +206,13 @@ cc_library {
+         },
+ 
+         android_arm: {
++            srcs: ["arch-arm/memset32.S"],
+             sanitize: {
+                 misc_undefined: ["integer"],
+             },
+         },
+         android_arm64: {
++            srcs: ["arch-arm64/android_memset.S"],
+             sanitize: {
+                 misc_undefined: ["integer"],
+             },
+diff --git a/libcutils/arch-arm/memset32.S b/libcutils/arch-arm/memset32.S
+new file mode 100644
+index 0000000..1e89636
+--- /dev/null
++++ b/libcutils/arch-arm/memset32.S
+@@ -0,0 +1,100 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++/*
++ *  memset32.S
++ *
++ */
++
++    .syntax unified
++
++    .text
++    .align
++
++    .global android_memset32
++    .type   android_memset32, %function
++    .global android_memset16
++    .type   android_memset16, %function
++
++        /*
++         * Optimized memset32 and memset16 for ARM.
++         *
++         * void android_memset16(uint16_t* dst, uint16_t value, size_t size);
++         * void android_memset32(uint32_t* dst, uint32_t value, size_t size);
++         *
++         */
++
++android_memset16:
++        .fnstart
++        cmp         r2, #1
++        bxle        lr
++
++        /* expand the data to 32 bits */
++        mov         r1, r1, lsl #16
++        orr         r1, r1, r1, lsr #16
++
++        /* align to 32 bits */
++        tst         r0, #2
++        strhne      r1, [r0], #2
++        subne       r2, r2, #2
++        .fnend
++
++android_memset32:
++        .fnstart
++        .cfi_startproc
++        str         lr, [sp, #-4]!
++        .cfi_def_cfa_offset 4
++        .cfi_rel_offset lr, 0
++
++        /* align the destination to a cache-line */
++        mov         r12, r1
++        mov         lr, r1
++        rsb         r3, r0, #0
++        ands        r3, r3, #0x1C
++        beq         .Laligned32
++        cmp         r3, r2
++        andhi       r3, r2, #0x1C
++        sub         r2, r2, r3
++
++        /* conditionally writes 0 to 7 words (length in r3) */
++        movs        r3, r3, lsl #28
++        stmiacs     r0!, {r1, lr}
++        stmiacs     r0!, {r1, lr}
++        stmiami     r0!, {r1, lr}
++        movs        r3, r3, lsl #2
++        strcs       r1, [r0], #4
++
++.Laligned32:
++        mov         r3, r1
++1:      subs        r2, r2, #32
++        stmiahs     r0!, {r1,r3,r12,lr}
++        stmiahs     r0!, {r1,r3,r12,lr}
++        bhs         1b
++        add         r2, r2, #32
++
++        /* conditionally stores 0 to 30 bytes */
++        movs        r2, r2, lsl #28
++        stmiacs     r0!, {r1,r3,r12,lr}
++        stmiami     r0!, {r1,lr}
++        movs        r2, r2, lsl #2
++        strcs       r1, [r0], #4
++        strhmi      lr, [r0], #2
++
++        ldr         lr, [sp], #4
++        .cfi_def_cfa_offset 0
++        .cfi_restore lr
++        bx          lr
++        .cfi_endproc
++        .fnend
+diff --git a/libcutils/arch-arm64/android_memset.S b/libcutils/arch-arm64/android_memset.S
+new file mode 100644
+index 0000000..9a83a68
+--- /dev/null
++++ b/libcutils/arch-arm64/android_memset.S
+@@ -0,0 +1,211 @@
++/* Copyright (c) 2012, Linaro Limited
++   All rights reserved.
++
++   Redistribution and use in source and binary forms, with or without
++   modification, are permitted provided that the following conditions are met:
++       * Redistributions of source code must retain the above copyright
++         notice, this list of conditions and the following disclaimer.
++       * Redistributions in binary form must reproduce the above copyright
++         notice, this list of conditions and the following disclaimer in the
++         documentation and/or other materials provided with the distribution.
++       * Neither the name of the Linaro nor the
++         names of its contributors may be used to endorse or promote products
++         derived from this software without specific prior written permission.
++
++   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++   "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++   LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++   A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++   HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++   LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++   DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++   THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++*/
++
++/* Assumptions:
++ *
++ * ARMv8-a, AArch64
++ * Unaligned accesses
++ *
++ */
++
++/* By default we assume that the DC instruction can be used to zero
++   data blocks more efficiently.  In some circumstances this might be
++   unsafe, for example in an asymmetric multiprocessor environment with
++   different DC clear lengths (neither the upper nor lower lengths are
++   safe to use). */
++
++#define dst  		x0
++#define count		x2
++#define tmp1		x3
++#define tmp1w		w3
++#define tmp2		x4
++#define tmp2w		w4
++#define zva_len_x	x5
++#define zva_len		w5
++#define zva_bits_x	x6
++
++#define A_l		x1
++#define A_lw		w1
++#define tmp3w		w9
++
++#define ENTRY(f) \
++  .text; \
++  .globl f; \
++  .align 0; \
++  .type f, %function; \
++  f: \
++  .cfi_startproc \
++
++#define END(f) \
++  .cfi_endproc; \
++  .size f, .-f; \
++
++ENTRY(android_memset16)
++	ands   A_lw, A_lw, #0xffff
++	b.eq	.Lzero_mem
++	orr	A_lw, A_lw, A_lw, lsl #16
++	b .Lexpand_to_64
++END(android_memset16)
++
++ENTRY(android_memset32)
++	cmp	    A_lw, #0
++	b.eq	.Lzero_mem
++.Lexpand_to_64:
++	orr	A_l, A_l, A_l, lsl #32
++.Ltail_maybe_long:
++	cmp	count, #64
++	b.ge	.Lnot_short
++.Ltail_maybe_tiny:
++	cmp	count, #15
++	b.le	.Ltail15tiny
++.Ltail63:
++	ands	tmp1, count, #0x30
++	b.eq	.Ltail15
++	add	dst, dst, tmp1
++	cmp	tmp1w, #0x20
++	b.eq	1f
++	b.lt	2f
++	stp	A_l, A_l, [dst, #-48]
++1:
++	stp	A_l, A_l, [dst, #-32]
++2:
++	stp	A_l, A_l, [dst, #-16]
++
++.Ltail15:
++	and	count, count, #15
++	add	dst, dst, count
++	stp	A_l, A_l, [dst, #-16]	/* Repeat some/all of last store. */
++	ret
++
++.Ltail15tiny:
++	/* Set up to 15 bytes.  Does not assume earlier memory
++	   being set.  */
++	tbz	count, #3, 1f
++	str	A_l, [dst], #8
++1:
++	tbz	count, #2, 1f
++	str	A_lw, [dst], #4
++1:
++	tbz	count, #1, 1f
++	strh	A_lw, [dst], #2
++1:
++	ret
++
++	/* Critical loop.  Start at a new cache line boundary.  Assuming
++	 * 64 bytes per line, this ensures the entire loop is in one line.  */
++	.p2align 6
++.Lnot_short:
++	neg	tmp2, dst
++	ands	tmp2, tmp2, #15
++	b.eq	2f
++	/* Bring DST to 128-bit (16-byte) alignment.  We know that there's
++	 * more than that to set, so we simply store 16 bytes and advance by
++	 * the amount required to reach alignment.  */
++	sub	count, count, tmp2
++	stp	A_l, A_l, [dst]
++	add	dst, dst, tmp2
++	/* There may be less than 63 bytes to go now.  */
++	cmp	count, #63
++	b.le	.Ltail63
++2:
++	sub	dst, dst, #16		/* Pre-bias.  */
++	sub	count, count, #64
++1:
++	stp	A_l, A_l, [dst, #16]
++	stp	A_l, A_l, [dst, #32]
++	stp	A_l, A_l, [dst, #48]
++	stp	A_l, A_l, [dst, #64]!
++	subs	count, count, #64
++	b.ge	1b
++	tst	count, #0x3f
++	add	dst, dst, #16
++	b.ne	.Ltail63
++	ret
++
++	/* For zeroing memory, check to see if we can use the ZVA feature to
++	 * zero entire 'cache' lines.  */
++.Lzero_mem:
++	mov	A_l, #0
++	cmp	count, #63
++	b.le	.Ltail_maybe_tiny
++	neg	tmp2, dst
++	ands	tmp2, tmp2, #15
++	b.eq	1f
++	sub	count, count, tmp2
++	stp	A_l, A_l, [dst]
++	add	dst, dst, tmp2
++	cmp	count, #63
++	b.le	.Ltail63
++1:
++	/* For zeroing small amounts of memory, it's not worth setting up
++	 * the line-clear code.  */
++	cmp	count, #128
++	b.lt	.Lnot_short
++	mrs	tmp1, dczid_el0
++	tbnz	tmp1, #4, .Lnot_short
++	mov	tmp3w, #4
++	and	zva_len, tmp1w, #15	/* Safety: other bits reserved.  */
++	lsl	zva_len, tmp3w, zva_len
++
++.Lzero_by_line:
++	/* Compute how far we need to go to become suitably aligned.  We're
++	 * already at quad-word alignment.  */
++	cmp	count, zva_len_x
++	b.lt	.Lnot_short		/* Not enough to reach alignment.  */
++	sub	zva_bits_x, zva_len_x, #1
++	neg	tmp2, dst
++	ands	tmp2, tmp2, zva_bits_x
++	b.eq	1f			/* Already aligned.  */
++	/* Not aligned, check that there's enough to copy after alignment.  */
++	sub	tmp1, count, tmp2
++	cmp	tmp1, #64
++	ccmp	tmp1, zva_len_x, #8, ge	/* NZCV=0b1000 */
++	b.lt	.Lnot_short
++	/* We know that there's at least 64 bytes to zero and that it's safe
++	 * to overrun by 64 bytes.  */
++	mov	count, tmp1
++2:
++	stp	A_l, A_l, [dst]
++	stp	A_l, A_l, [dst, #16]
++	stp	A_l, A_l, [dst, #32]
++	subs	tmp2, tmp2, #64
++	stp	A_l, A_l, [dst, #48]
++	add	dst, dst, #64
++	b.ge	2b
++	/* We've overrun a bit, so adjust dst downwards.  */
++	add	dst, dst, tmp2
++1:
++	sub	count, count, zva_len_x
++3:
++	dc	zva, dst
++	add	dst, dst, zva_len_x
++	subs	count, count, zva_len_x
++	b.ge	3b
++	ands	count, count, zva_bits_x
++	b.ne	.Ltail_maybe_long
++	ret
++END(android_memset32)
+diff --git a/libcutils/fs_config.cpp b/libcutils/fs_config.cpp
+index a6835fc..f686b46 100644
+--- a/libcutils/fs_config.cpp
++++ b/libcutils/fs_config.cpp
+@@ -86,7 +86,7 @@ static const struct fs_path_config android_dirs[] = {
+     { 00751, AID_ROOT,         AID_SHELL,        0, "system/bin" },
+     { 00755, AID_ROOT,         AID_ROOT,         0, "system/etc/ppp" },
+     { 00755, AID_ROOT,         AID_SHELL,        0, "system/vendor" },
+-    { 00750, AID_ROOT,         AID_SHELL,        0, "system/xbin" },
++    { 00751, AID_ROOT,         AID_SHELL,        0, "system/xbin" },
+     { 00751, AID_ROOT,         AID_SHELL,        0, "system/apex/*/bin" },
+     { 00751, AID_ROOT,         AID_SHELL,        0, "system_ext/bin" },
+     { 00751, AID_ROOT,         AID_SHELL,        0, "system_ext/apex/*/bin" },
+diff --git a/libcutils/strdup16to8.cpp b/libcutils/strdup16to8.cpp
+new file mode 100644
+index 0000000..eb9d5ac
+--- /dev/null
++++ b/libcutils/strdup16to8.cpp
+@@ -0,0 +1,174 @@
++/* libs/cutils/strdup16to8.c
++**
++** Copyright 2006, The Android Open Source Project
++**
++** Licensed under the Apache License, Version 2.0 (the "License"); 
++** you may not use this file except in compliance with the License. 
++** You may obtain a copy of the License at 
++**
++**     http://www.apache.org/licenses/LICENSE-2.0 
++**
++** Unless required by applicable law or agreed to in writing, software 
++** distributed under the License is distributed on an "AS IS" BASIS, 
++** WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. 
++** See the License for the specific language governing permissions and 
++** limitations under the License.
++*/
++
++#include <assert.h>
++#include <limits.h>  /* for SIZE_MAX */
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++extern "C" {
++char* strndup16to8(const char16_t* s, size_t n);
++size_t strnlen16to8(const char16_t* s, size_t n);
++char* strncpy16to8(char* dest, const char16_t* s, size_t n);
++}
++
++
++/**
++ * Given a UTF-16 string, compute the length of the corresponding UTF-8
++ * string in bytes.
++ */
++extern size_t strnlen16to8(const char16_t* utf16Str, size_t len)
++{
++    size_t utf8Len = 0;
++
++    /* A small note on integer overflow. The result can
++     * potentially be as big as 3*len, which will overflow
++     * for len > SIZE_MAX/3.
++     *
++     * Moreover, the result of a strnlen16to8 is typically used
++     * to allocate a destination buffer to strncpy16to8 which
++     * requires one more byte to terminate the UTF-8 copy, and
++     * this is generally done by careless users by incrementing
++     * the result without checking for integer overflows, e.g.:
++     *
++     *   dst = malloc(strnlen16to8(utf16,len)+1)
++     *
++     * Due to this, the following code will try to detect
++     * overflows, and never return more than (SIZE_MAX-1)
++     * when it detects one. A careless user will try to malloc
++     * SIZE_MAX bytes, which will return NULL which can at least
++     * be detected appropriately.
++     *
++     * As far as I know, this function is only used by strndup16(),
++     * but better be safe than sorry.
++     */
++
++    /* Fast path for the usual case where 3*len is < SIZE_MAX-1.
++     */
++    if (len < (SIZE_MAX-1)/3) {
++        while (len != 0) {
++            len--;
++            unsigned int uic = *utf16Str++;
++
++            if (uic > 0x07ff)
++                utf8Len += 3;
++            else if (uic > 0x7f || uic == 0)
++                utf8Len += 2;
++            else
++                utf8Len++;
++        }
++        return utf8Len;
++    }
++
++    /* The slower but paranoid version */
++    while (len != 0) {
++        len--;
++        unsigned int  uic     = *utf16Str++;
++        size_t        utf8Cur = utf8Len;
++
++        if (uic > 0x07ff)
++            utf8Len += 3;
++        else if (uic > 0x7f || uic == 0)
++            utf8Len += 2;
++        else
++            utf8Len++;
++
++        if (utf8Len < utf8Cur) /* overflow detected */
++            return SIZE_MAX-1;
++    }
++
++    /* don't return SIZE_MAX to avoid common user bug */
++    if (utf8Len == SIZE_MAX)
++        utf8Len = SIZE_MAX-1;
++
++    return utf8Len;
++}
++
++
++/**
++ * Convert a Java-Style UTF-16 string + length to a JNI-Style UTF-8 string.
++ *
++ * This basically means: embedded \0's in the UTF-16 string are encoded
++ * as "0xc0 0x80"
++ *
++ * Make sure you allocate "utf8Str" with the result of strlen16to8() + 1,
++ * not just "len".
++ *
++ * Please note, a terminated \0 is always added, so your result will always
++ * be "strlen16to8() + 1" bytes long.
++ */
++extern char* strncpy16to8(char* utf8Str, const char16_t* utf16Str, size_t len)
++{
++    char* utf8cur = utf8Str;
++
++    /* Note on overflows: We assume the user did check the result of
++     * strnlen16to8() properly or at a minimum checked the result of
++     * its malloc(SIZE_MAX) in case of overflow.
++     */
++    while (len != 0) {
++        len--;
++        unsigned int uic = *utf16Str++;
++
++        if (uic > 0x07ff) {
++            *utf8cur++ = (uic >> 12) | 0xe0;
++            *utf8cur++ = ((uic >> 6) & 0x3f) | 0x80;
++            *utf8cur++ = (uic & 0x3f) | 0x80;
++        } else if (uic > 0x7f || uic == 0) {
++            *utf8cur++ = (uic >> 6) | 0xc0;
++            *utf8cur++ = (uic & 0x3f) | 0x80;
++        } else {
++            *utf8cur++ = uic;
++
++            if (uic == 0) {
++                break;
++            }
++        }
++    }
++
++   *utf8cur = '\0';
++
++   return utf8Str;
++}
++
++/**
++ * Convert a UTF-16 string to UTF-8.
++ *
++ */
++char * strndup16to8 (const char16_t* s, size_t n)
++{
++    if (s == NULL) {
++        return NULL;
++    }
++
++    size_t len = strnlen16to8(s, n);
++
++    /* We are paranoid, and we check for SIZE_MAX-1
++     * too since it is an overflow value for our
++     * strnlen16to8 implementation.
++     */
++    if (len >= SIZE_MAX-1)
++        return NULL;
++
++    char* ret = static_cast<char*>(malloc(len + 1));
++    if (ret == NULL)
++        return NULL;
++
++    strncpy16to8 (ret, s, n);
++
++    return ret;
++}
+diff --git a/libcutils/strdup8to16.cpp b/libcutils/strdup8to16.cpp
+new file mode 100644
+index 0000000..1ce53e7
+--- /dev/null
++++ b/libcutils/strdup8to16.cpp
+@@ -0,0 +1,222 @@
++/* libs/cutils/strdup8to16.c
++**
++** Copyright 2006, The Android Open Source Project
++**
++** Licensed under the Apache License, Version 2.0 (the "License"); 
++** you may not use this file except in compliance with the License. 
++** You may obtain a copy of the License at 
++**
++**     http://www.apache.org/licenses/LICENSE-2.0 
++**
++** Unless required by applicable law or agreed to in writing, software 
++** distributed under the License is distributed on an "AS IS" BASIS, 
++** WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. 
++** See the License for the specific language governing permissions and 
++** limitations under the License.
++*/
++
++#include <assert.h>
++#include <limits.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++extern "C" {
++char16_t* strdup8to16(const char* s, size_t* out_len);
++size_t strlen8to16(const char* utf8Str);
++char16_t* strcpy8to16(char16_t* dest, const char* s, size_t* out_len);
++char16_t* strcpylen8to16(char16_t* dest, const char* s, int length, size_t* out_len);
++}
++
++/* See http://www.unicode.org/reports/tr22/ for discussion
++ * on invalid sequences
++ */
++
++#define UTF16_REPLACEMENT_CHAR 0xfffd
++
++/* Clever trick from Dianne that returns 1-4 depending on leading bit sequence*/
++#define UTF8_SEQ_LENGTH(ch) (((0xe5000000 >> (((ch) >> 3) & 0x1e)) & 3) + 1)
++
++/* note: macro expands to multiple lines */
++#define UTF8_SHIFT_AND_MASK(unicode, byte)  \
++            (unicode)<<=6; (unicode) |= (0x3f & (byte));
++
++#define UNICODE_UPPER_LIMIT 0x10fffd    
++
++/**
++ * out_len is an out parameter (which may not be null) containing the
++ * length of the UTF-16 string (which may contain embedded \0's)
++ */
++
++extern char16_t * strdup8to16 (const char* s, size_t *out_len)
++{
++    char16_t *ret;
++    size_t len;
++
++    if (s == NULL) return NULL;
++
++    len = strlen8to16(s);
++
++    // fail on overflow
++    if (len && SIZE_MAX/len < sizeof(char16_t))
++        return NULL;
++
++    // no plus-one here. UTF-16 strings are not null terminated
++    ret = (char16_t *) malloc (sizeof(char16_t) * len);
++
++    return strcpy8to16 (ret, s, out_len);
++}
++
++/**
++ * Like "strlen", but for strings encoded with Java's modified UTF-8.
++ *
++ * The value returned is the number of UTF-16 characters required
++ * to represent this string.
++ */
++extern size_t strlen8to16 (const char* utf8Str)
++{
++    size_t len = 0;
++    int ic;
++    int expected = 0;
++
++    while ((ic = *utf8Str++) != '\0') {
++        /* bytes that start 0? or 11 are lead bytes and count as characters.*/
++        /* bytes that start 10 are extention bytes and are not counted */
++         
++        if ((ic & 0xc0) == 0x80) {
++            /* count the 0x80 extention bytes. if we have more than
++             * expected, then start counting them because strcpy8to16
++             * will insert UTF16_REPLACEMENT_CHAR's
++             */
++            expected--;
++            if (expected < 0) {
++                len++;
++            }
++        } else {
++            len++;
++            expected = UTF8_SEQ_LENGTH(ic) - 1;
++
++            /* this will result in a surrogate pair */
++            if (expected == 3) {
++                len++;
++            }
++        }
++    }
++
++    return len;
++}
++
++
++
++/*
++ * Retrieve the next UTF-32 character from a UTF-8 string.
++ *
++ * Stops at inner \0's
++ *
++ * Returns UTF16_REPLACEMENT_CHAR if an invalid sequence is encountered
++ *
++ * Advances "*pUtf8Ptr" to the start of the next character.
++ */
++static inline uint32_t getUtf32FromUtf8(const char** pUtf8Ptr)
++{
++    uint32_t ret;
++    int seq_len;
++    int i;
++
++    /* Mask for leader byte for lengths 1, 2, 3, and 4 respectively*/
++    static const unsigned char leaderMask[4] = {0xff, 0x1f, 0x0f, 0x07};
++
++    /* Bytes that start with bits "10" are not leading characters. */
++    if (((**pUtf8Ptr) & 0xc0) == 0x80) {
++        (*pUtf8Ptr)++;
++        return UTF16_REPLACEMENT_CHAR;
++    }
++
++    /* note we tolerate invalid leader 11111xxx here */    
++    seq_len = UTF8_SEQ_LENGTH(**pUtf8Ptr);
++
++    ret = (**pUtf8Ptr) & leaderMask [seq_len - 1];
++
++    if (**pUtf8Ptr == '\0') return ret;
++
++    (*pUtf8Ptr)++;
++    for (i = 1; i < seq_len ; i++, (*pUtf8Ptr)++) {
++        if ((**pUtf8Ptr) == '\0') return UTF16_REPLACEMENT_CHAR;
++        if (((**pUtf8Ptr) & 0xc0) != 0x80) return UTF16_REPLACEMENT_CHAR;
++
++        UTF8_SHIFT_AND_MASK(ret, **pUtf8Ptr);
++    }
++
++    return ret;
++}
++
++
++/**
++ * out_len is an out parameter (which may not be null) containing the
++ * length of the UTF-16 string (which may contain embedded \0's)
++ */
++
++extern char16_t * strcpy8to16 (char16_t *utf16Str, const char*utf8Str, 
++                                       size_t *out_len)
++{   
++    char16_t *dest = utf16Str;
++
++    while (*utf8Str != '\0') {
++        uint32_t ret;
++
++        ret = getUtf32FromUtf8(&utf8Str);
++
++        if (ret <= 0xffff) {
++            *dest++ = (char16_t) ret;
++        } else if (ret <= UNICODE_UPPER_LIMIT)  {
++            /* Create surrogate pairs */
++            /* See http://en.wikipedia.org/wiki/UTF-16/UCS-2#Method_for_code_points_in_Plane_1.2C_Plane_2 */
++
++            *dest++ = 0xd800 | ((ret - 0x10000) >> 10);
++            *dest++ = 0xdc00 | ((ret - 0x10000) &  0x3ff);
++        } else {
++            *dest++ = UTF16_REPLACEMENT_CHAR;
++        }
++    }
++
++    *out_len = dest - utf16Str;
++
++    return utf16Str;
++}
++
++/**
++ * length is the number of characters in the UTF-8 string.
++ * out_len is an out parameter (which may not be null) containing the
++ * length of the UTF-16 string (which may contain embedded \0's)
++ */
++
++extern char16_t * strcpylen8to16 (char16_t *utf16Str, const char*utf8Str,
++                                       int length, size_t *out_len)
++{
++    /* TODO: Share more of this code with the method above. Only 2 lines changed. */
++    
++    char16_t *dest = utf16Str;
++
++    const char *end = utf8Str + length; /* This line */
++    while (utf8Str < end) {             /* and this line changed. */
++        uint32_t ret;
++
++        ret = getUtf32FromUtf8(&utf8Str);
++
++        if (ret <= 0xffff) {
++            *dest++ = (char16_t) ret;
++        } else if (ret <= UNICODE_UPPER_LIMIT)  {
++            /* Create surrogate pairs */
++            /* See http://en.wikipedia.org/wiki/UTF-16/UCS-2#Method_for_code_points_in_Plane_1.2C_Plane_2 */
++
++            *dest++ = 0xd800 | ((ret - 0x10000) >> 10);
++            *dest++ = 0xdc00 | ((ret - 0x10000) &  0x3ff);
++        } else {
++            *dest++ = UTF16_REPLACEMENT_CHAR;
++        }
++    }
++
++    *out_len = dest - utf16Str;
++
++    return utf16Str;
++}
+diff --git a/libnetutils/ifc_utils.c b/libnetutils/ifc_utils.c
+index 5999e39..3ddadf8 100644
+--- a/libnetutils/ifc_utils.c
++++ b/libnetutils/ifc_utils.c
+@@ -24,6 +24,7 @@
+ #include <linux/ipv6_route.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/sockios.h>
++#include <linux/un.h>
+ #include <net/if.h>
+ #include <netdb.h>
+ #include <netinet/in.h>
+@@ -727,3 +728,123 @@ ifc_configure(const char *ifname,
+ 
+     return 0;
+ }
++
++static int ifc_netd_sock_init(void) {
++    int ifc_netd_sock;
++    const int one = 1;
++    struct sockaddr_un netd_addr;
++
++    ifc_netd_sock = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (ifc_netd_sock < 0) {
++        printerr("ifc_netd_sock_init: create socket failed");
++        return -1;
++    }
++
++    setsockopt(ifc_netd_sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++    memset(&netd_addr, 0, sizeof(netd_addr));
++    netd_addr.sun_family = AF_UNIX;
++    strlcpy(netd_addr.sun_path, "/dev/socket/netd", sizeof(netd_addr.sun_path));
++    if (TEMP_FAILURE_RETRY(connect(ifc_netd_sock,
++                 (const struct sockaddr*)&netd_addr,
++                 sizeof(netd_addr))) != 0) {
++        printerr("ifc_netd_sock_init: connect to netd failed, fd=%d, err: %d(%s)",
++            ifc_netd_sock, errno, strerror(errno));
++        close(ifc_netd_sock);
++        return -1;
++    }
++
++    if (DBG) printerr("ifc_netd_sock_init fd=%d", ifc_netd_sock);
++    return ifc_netd_sock;
++}
++
++int ifc_set_throttle(const char *ifname, int rxKbps, int txKbps) {
++    FILE* fnetd = NULL;
++    int ret = -1;
++    int seq = 1;
++    char rcv_buf[24];
++    int netd_sock = 0;
++
++    ALOGD("enter ifc_set_throttle: ifname = %s, rx = %d kbs, tx = %d kbs", ifname, rxKbps, txKbps);
++
++    netd_sock = ifc_netd_sock_init();
++    if (netd_sock <= 0)
++        goto exit;
++
++    fnetd = fdopen(netd_sock, "r+");
++    if (fnetd == NULL) {
++        ALOGE("open netd socket failed, err:%d(%s)", errno, strerror(errno));
++        close(netd_sock);
++        goto exit;
++    }
++    if (fprintf(fnetd, "%d interface setthrottle %s %d %d", seq, ifname, rxKbps, txKbps) < 0) {
++        goto exit;
++    }
++    if (fputc(0, fnetd) == EOF || fflush(fnetd) != 0) {
++        goto exit;
++    }
++    ret = 0;
++
++    memset(rcv_buf, 0, sizeof(rcv_buf));
++    if (fread(rcv_buf, 1, sizeof(rcv_buf) - 1, fnetd) > 0) {
++        ALOGD("response: %s", rcv_buf);
++    }
++exit:
++    if (fnetd != NULL) {
++        fclose(fnetd);
++    }
++
++    return ret;
++}
++
++#define SIOCSTXQSTATE (SIOCDEVPRIVATE + 0)
++#define SIOCSCCMNICFG (SIOCDEVPRIVATE + 1)
++
++int ifc_set_txq_state(const char *ifname, int state) {
++    struct ifreq ifr;
++    int ret, ctl_sock;
++
++    memset(&ifr, 0, sizeof(struct ifreq));
++    strncpy(ifr.ifr_name, ifname, IFNAMSIZ);
++    ifr.ifr_name[IFNAMSIZ - 1] = 0;
++    ifr.ifr_ifru.ifru_ivalue = state;
++
++    ctl_sock = socket(AF_INET, SOCK_DGRAM, 0);
++    if (ctl_sock < 0) {
++        ALOGE("create ctl socket failed\n");
++        return -1;
++    }
++    ret = ioctl(ctl_sock, SIOCSTXQSTATE, &ifr);
++    if (ret < 0)
++        ALOGE("ifc_set_txq_state failed, err:%d(%s)\n", errno, strerror(errno));
++    else
++        ALOGI("ifc_set_txq_state as %d, ret: %d\n", state, ret);
++
++    close(ctl_sock);
++    return ret;
++}
++
++int ifc_ccmni_md_cfg(const char *ifname, int md_id) {
++    struct ifreq ifr;
++    int ret = 0;
++    int ctl_sock = 0;
++
++    ifc_init_ifr(ifname, &ifr);
++    ifr.ifr_ifru.ifru_ivalue = md_id;
++
++    ctl_sock = socket(AF_INET, SOCK_DGRAM, 0);
++    if (ctl_sock < 0) {
++        printerr("ifc_ccmni_md_cfg: create ctl socket failed\n");
++        return -1;
++    }
++
++    if (ioctl(ctl_sock, SIOCSCCMNICFG, &ifr) < 0) {
++        printerr("ifc_ccmni_md_configure(ifname=%s, md_id=%d) error:%d(%s)",
++            ifname, md_id, errno, strerror(errno));
++        ret = -1;
++    } else {
++        printerr("ifc_ccmni_md_configure(ifname=%s, md_id=%d) OK", ifname, md_id);
++    }
++
++    close(ctl_sock);
++    return ret;
++}
+diff --git a/libnetutils/include/netutils/ifc.h b/libnetutils/include/netutils/ifc.h
+index ee896ac..49b6fd5 100644
+--- a/libnetutils/include/netutils/ifc.h
++++ b/libnetutils/include/netutils/ifc.h
+@@ -64,6 +64,10 @@ extern int ifc_configure(const char *ifname, in_addr_t address,
+ 
+ extern in_addr_t prefixLengthToIpv4Netmask(int prefix_length);
+ 
++extern int ifc_set_throttle(const char *ifname, int rxKbps, int txKbps);
++extern int ifc_set_txq_state(const char *ifname, int state);
++extern int ifc_ccmni_md_cfg(const char *ifname, int md_id);
++
+ __END_DECLS
+ 
+ #endif /* _NETUTILS_IFC_H_ */
+diff --git a/libprocessgroup/cgroup_map.cpp b/libprocessgroup/cgroup_map.cpp
+index 8c00326..4c6f535 100644
+--- a/libprocessgroup/cgroup_map.cpp
++++ b/libprocessgroup/cgroup_map.cpp
+@@ -229,8 +229,9 @@ int CgroupMap::ActivateControllers(const std::string& path) const {
+         auto controller_count = ACgroupFile_getControllerCount();
+         for (uint32_t i = 0; i < controller_count; ++i) {
+             const ACgroupController* controller = ACgroupFile_getController(i);
+-            if (ACgroupController_getFlags(controller) &
+-                CGROUPRC_CONTROLLER_FLAG_NEEDS_ACTIVATION) {
++            if ((ACgroupController_getFlags(controller) &
++                 (CGROUPRC_CONTROLLER_FLAG_NEEDS_ACTIVATION | CGROUPRC_CONTROLLER_FLAG_MOUNTED)) ==
++                (CGROUPRC_CONTROLLER_FLAG_NEEDS_ACTIVATION | CGROUPRC_CONTROLLER_FLAG_MOUNTED)) {
+                 std::string str("+");
+                 str.append(ACgroupController_getName(controller));
+                 if (!WriteStringToFile(str, path + "/cgroup.subtree_control")) {
+diff --git a/libprocessgroup/processgroup.cpp b/libprocessgroup/processgroup.cpp
+index 267e62c..ebb4ef8 100644
+--- a/libprocessgroup/processgroup.cpp
++++ b/libprocessgroup/processgroup.cpp
+@@ -69,6 +69,23 @@ bool CgroupGetControllerPath(const std::string& cgroup_name, std::string* path)
+     return true;
+ }
+ 
++static bool GetProcessGroupControllerPath(std::string* path, bool* is_v2 = nullptr) {
++    auto& map = CgroupMap::GetInstance();
++    auto cgroup2 = map.FindController(CGROUPV2_CONTROLLER_NAME);
++    if (cgroup2.IsUsable()) {
++        *path = cgroup2.path();
++        if (is_v2) *is_v2 = true;
++        return true;
++    }
++    auto cpuacct = map.FindController("cpuacct");
++    if (cpuacct.IsUsable()) {
++        *path = cpuacct.path();
++        if (is_v2) *is_v2 = false;
++        return true;
++    }
++    return false;
++}
++
+ static bool CgroupGetMemcgAppsPath(std::string* path) {
+     CgroupController controller = CgroupMap::GetInstance().FindController("memory");
+ 
+@@ -246,7 +263,7 @@ void removeAllProcessGroupsInternal(bool empty_only) {
+     std::vector<std::string> cgroups;
+     std::string path, memcg_apps_path;
+ 
+-    if (CgroupGetControllerPath(CGROUPV2_CONTROLLER_NAME, &path)) {
++    if (GetProcessGroupControllerPath(&path)) {
+         cgroups.push_back(path);
+     }
+     if (CgroupGetMemcgAppsPath(&memcg_apps_path) && memcg_apps_path != path) {
+@@ -418,7 +435,9 @@ static int DoKillProcessGroupOnce(const char* cgroup, uid_t uid, int initialPid,
+ static int KillProcessGroup(uid_t uid, int initialPid, int signal, int retries,
+                             int* max_processes) {
+     std::string hierarchy_root_path;
+-    CgroupGetControllerPath(CGROUPV2_CONTROLLER_NAME, &hierarchy_root_path);
++    if (!GetProcessGroupControllerPath(&hierarchy_root_path)) {
++        return -1;
++    }
+     const char* cgroup = hierarchy_root_path.c_str();
+ 
+     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+@@ -558,8 +577,11 @@ int createProcessGroup(uid_t uid, int initialPid, bool memControl) {
+         }
+     }
+ 
+-    CgroupGetControllerPath(CGROUPV2_CONTROLLER_NAME, &cgroup);
+-    return createProcessGroupInternal(uid, initialPid, cgroup, true);
++    bool use_v2 = false;
++    if (!GetProcessGroupControllerPath(&cgroup, &use_v2)) {
++        return -ENOENT;
++    }
++    return createProcessGroupInternal(uid, initialPid, cgroup, use_v2);
+ }
+ 
+ static bool SetProcessGroupValue(int tid, const std::string& attr_name, int64_t value) {
+diff --git a/libprocessgroup/setup/cgroup_map_write.cpp b/libprocessgroup/setup/cgroup_map_write.cpp
+index 3831ef2..1d75fb5 100644
+--- a/libprocessgroup/setup/cgroup_map_write.cpp
++++ b/libprocessgroup/setup/cgroup_map_write.cpp
+@@ -278,6 +278,7 @@ static bool SetupCgroup(const CgroupDescriptor& descriptor) {
+                 if (mount("none", controller->path(), "cgroup2", MS_NODEV | MS_NOEXEC | MS_NOSUID,
+                           nullptr) < 0) {
+                     PLOG(ERROR) << "Failed to mount cgroup v2";
++                    return false;
+                 }
+             }
+ 
+diff --git a/libutils/String8.cpp b/libutils/String8.cpp
+index 3690389..989527f 100644
+--- a/libutils/String8.cpp
++++ b/libutils/String8.cpp
+@@ -431,8 +431,7 @@ void String8::toLower()
+ // ---------------------------------------------------------------------------
+ // Path functions
+ 
+-static void setPathName(String8& s, const char* name) {
+-    size_t len = strlen(name);
++static void setPathNameLen(String8& s, const char* name, size_t len) {
+     char* buf = s.lockBuffer(len);
+ 
+     memcpy(buf, name, len);
+@@ -444,6 +443,25 @@ static void setPathName(String8& s, const char* name) {
+     s.unlockBuffer(len);
+ }
+ 
++static void setPathName(String8& s, const char* name) {
++    setPathNameLen(s, name, strlen(name));
++}
++
++extern "C" __attribute__((visibility("default")))
++void _ZN7android7String811setPathNameEPKc(String8* self, const char* name) {
++    setPathNameLen(*self, name, strlen(name));
++}
++
++#ifdef __LP64__
++extern "C" __attribute__((visibility("default")))
++void _ZN7android7String811setPathNameEPKcm(String8* self, const char* name, size_t len) {
++#else
++extern "C" __attribute__((visibility("default")))
++void _ZN7android7String811setPathNameEPKcj(String8* self, const char* name, size_t len) {
++#endif
++    setPathNameLen(*self, name, len);
++}
++
+ String8 String8::getPathLeaf(void) const
+ {
+     const char* cp;
+diff --git a/libutils/Threads.cpp b/libutils/Threads.cpp
+index e756fec..242bfa3 100644
+--- a/libutils/Threads.cpp
++++ b/libutils/Threads.cpp
+@@ -657,7 +657,9 @@ status_t Thread::readyToRun()
+ 
+ status_t Thread::run(const char* name, int32_t priority, size_t stack)
+ {
+-    LOG_ALWAYS_FATAL_IF(name == nullptr, "thread name not provided to Thread::run");
++    if (name == nullptr) {
++        name = "Thread";
++    }
+ 
+     Mutex::Autolock _l(mLock);
+ 
+@@ -672,8 +674,8 @@ status_t Thread::run(const char* name, int32_t priority, size_t stack)
+     mExitPending = false;
+     mThread = thread_id_t(-1);
+ 
+-    // hold a strong reference on ourself
+-    mHoldSelf = sp<Thread>::fromExisting(this);
++    // hold a strong reference on ourself (force_set allows legacy prebuilt blobs calling run() before sp<> ownership)
++    mHoldSelf.force_set(this);
+ 
+     mRunning = true;
+ 

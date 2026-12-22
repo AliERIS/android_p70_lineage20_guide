@@ -1,0 +1,66 @@
+diff --git a/src/com/android/settings/SettingsPreferenceFragment.java b/src/com/android/settings/SettingsPreferenceFragment.java
+index 8c97f02..a1ea0a6 100644
+--- a/src/com/android/settings/SettingsPreferenceFragment.java
++++ b/src/com/android/settings/SettingsPreferenceFragment.java
+@@ -689,7 +689,8 @@ public abstract class SettingsPreferenceFragment extends InstrumentedPreferenceF
+     }
+ 
+     protected boolean hasNextButton() {
+-        return ((ButtonBarHandler) getActivity()).hasNextButton();
++        return getActivity() instanceof ButtonBarHandler
++                && ((ButtonBarHandler) getActivity()).hasNextButton();
+     }
+ 
+     protected Button getNextButton() {
+diff --git a/src/com/android/settings/connecteddevice/usb/UsbBackend.java b/src/com/android/settings/connecteddevice/usb/UsbBackend.java
+index a4ca405..d852baa 100644
+--- a/src/com/android/settings/connecteddevice/usb/UsbBackend.java
++++ b/src/com/android/settings/connecteddevice/usb/UsbBackend.java
+@@ -164,7 +164,15 @@ public class UsbBackend {
+                 && mPortStatus.isRoleCombinationSupported(POWER_ROLE_SOURCE, DATA_ROLE_HOST);
+     }
+ 
++    public boolean isPortListEmpty() {
++        List<UsbPort> ports = mUsbManager.getPorts();
++        return ports == null || ports.isEmpty();
++    }
++
+     public boolean isSingleDataRoleSupported() {
++        if (isPortListEmpty()) {
++            return true;
++        }
+         return mPort != null && mPortStatus != null
+                 && ((!mPortStatus
+                 .isRoleCombinationSupported(POWER_ROLE_SINK, DATA_ROLE_HOST)
+@@ -177,6 +185,9 @@ public class UsbBackend {
+     }
+ 
+     public boolean isSinglePowerRoleSupported() {
++        if (isPortListEmpty()) {
++            return true;
++        }
+         return mPort != null && mPortStatus != null
+                 && ((!mPortStatus
+                 .isRoleCombinationSupported(POWER_ROLE_SINK, DATA_ROLE_DEVICE)
+diff --git a/src/com/android/settings/connecteddevice/usb/UsbConnectionBroadcastReceiver.java b/src/com/android/settings/connecteddevice/usb/UsbConnectionBroadcastReceiver.java
+index 1a1f8ba..76b24e8 100644
+--- a/src/com/android/settings/connecteddevice/usb/UsbConnectionBroadcastReceiver.java
++++ b/src/com/android/settings/connecteddevice/usb/UsbConnectionBroadcastReceiver.java
+@@ -90,6 +90,17 @@ public class UsbConnectionBroadcastReceiver extends BroadcastReceiver implements
+             mFunctions = functions;
+             mDataRole = mUsbBackend.getDataRole();
+             mPowerRole = mUsbBackend.getPowerRole();
++            if (mConnected && mDataRole == UsbPortStatus.DATA_ROLE_NONE
++                    && mPowerRole == UsbPortStatus.POWER_ROLE_NONE
++                    && mUsbBackend.isPortListEmpty()) {
++                if (intent.getExtras().getBoolean(UsbManager.USB_HOST_CONNECTED)) {
++                    mDataRole = UsbPortStatus.DATA_ROLE_HOST;
++                    mPowerRole = UsbPortStatus.POWER_ROLE_SOURCE;
++                } else {
++                    mDataRole = UsbPortStatus.DATA_ROLE_DEVICE;
++                    mPowerRole = UsbPortStatus.POWER_ROLE_SINK;
++                }
++            }
+         } else if (UsbManager.ACTION_USB_PORT_CHANGED.equals(intent.getAction())) {
+             UsbPortStatus portStatus = intent.getExtras()
+                     .getParcelable(UsbManager.EXTRA_PORT_STATUS);

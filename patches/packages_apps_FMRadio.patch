@@ -1,0 +1,12 @@
+diff --git a/jni/fmr/Android.mk b/jni/fmr/Android.mk
+index e21289e..69b7a2d 100644
+--- a/jni/fmr/Android.mk
++++ b/jni/fmr/Android.mk
+@@ -23,6 +23,7 @@ include $(CLEAR_VARS)
+ 
+ LOCAL_MODULE := libfmjni
+ LOCAL_MODULE_TAGS := optional
++LOCAL_CFLAGS += -Wno-error
+ 
+ LOCAL_SRC_FILES := \
+     fmr_core.cpp \

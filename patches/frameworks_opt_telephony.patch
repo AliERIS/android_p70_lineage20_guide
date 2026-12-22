@@ -1,0 +1,33 @@
+diff --git a/src/java/com/android/internal/telephony/GsmCdmaPhone.java b/src/java/com/android/internal/telephony/GsmCdmaPhone.java
+index e865f18..45cac66 100644
+--- a/src/java/com/android/internal/telephony/GsmCdmaPhone.java
++++ b/src/java/com/android/internal/telephony/GsmCdmaPhone.java
+@@ -3125,9 +3125,25 @@ public class GsmCdmaPhone extends Phone {
+                 if (version != null) {
+                     int length = version.length();
+                     final int MAX_VERSION_LEN = SystemProperties.PROP_VALUE_MAX/2;
+-                    TelephonyManager.from(mContext).setBasebandVersionForPhone(getPhoneId(),
+-                            length <= MAX_VERSION_LEN ? version
+-                                : version.substring(length - MAX_VERSION_LEN, length));
++                    String trimmed = length <= MAX_VERSION_LEN ? version
++                            : version.substring(length - MAX_VERSION_LEN, length);
++                    try {
++                        TelephonyManager.from(mContext).setBasebandVersionForPhone(getPhoneId(),
++                                trimmed);
++                    } catch (IllegalArgumentException e) {
++                        // Sysprop comma escaping ('\,') can push joined dual-SIM values past 91 bytes.
++                        trimmed = trimmed.replace(",", "");
++                        final int SAFE_LEN = 43;
++                        if (trimmed.length() > SAFE_LEN) {
++                            trimmed = trimmed.substring(trimmed.length() - SAFE_LEN);
++                        }
++                        try {
++                            TelephonyManager.from(mContext).setBasebandVersionForPhone(getPhoneId(),
++                                    trimmed);
++                        } catch (IllegalArgumentException ignored) {
++                            loge("Baseband version property exceeds limit: " + trimmed);
++                        }
++                    }
+                 }
+             break;
+ 

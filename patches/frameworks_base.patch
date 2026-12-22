@@ -1,0 +1,45 @@
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/fragment/CollapsedStatusBarFragment.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/fragment/CollapsedStatusBarFragment.java
+index 7e548677..3a0931ae 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/fragment/CollapsedStatusBarFragment.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/fragment/CollapsedStatusBarFragment.java
+@@ -398,6 +398,9 @@ public class CollapsedStatusBarFragment extends Fragment implements CommandQueue
+ 
+     @Override
+     public void onTuningChanged(String key, String newValue) {
++        if (getContext() == null) {
++            return;
++        }
+         boolean wasClockBlacklisted = mIsClockBlacklisted;
+         mIsClockBlacklisted = StatusBarIconController.getIconHideList(
+                 mContext, newValue).contains("clock");
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/policy/FlashlightControllerImpl.java b/packages/SystemUI/src/com/android/systemui/statusbar/policy/FlashlightControllerImpl.java
+index 5dcafb37..4d6dc99e 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/policy/FlashlightControllerImpl.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/policy/FlashlightControllerImpl.java
+@@ -177,15 +177,19 @@ public class FlashlightControllerImpl implements FlashlightController {
+     private String getCameraId() throws CameraAccessException {
+         String[] ids = mCameraManager.getCameraIdList();
+         for (String id : ids) {
+-            CameraCharacteristics c = mCameraManager.getCameraCharacteristics(id);
+-            Boolean flashAvailable = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+-            Integer lensFacing = c.get(CameraCharacteristics.LENS_FACING);
+-            if (flashAvailable != null && flashAvailable
+-                    && lensFacing != null && lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
+-                return id;
++            try {
++                CameraCharacteristics c = mCameraManager.getCameraCharacteristics(id);
++                Boolean flashAvailable = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
++                Integer lensFacing = c.get(CameraCharacteristics.LENS_FACING);
++                if (flashAvailable != null && flashAvailable
++                        && lensFacing != null && lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
++                    return id;
++                }
++            } catch (CameraAccessException e) {
++                // HAL1 devices do not implement getCameraCharacteristics; fall back to back camera 0 if present.
+             }
+         }
+-        return null;
++        return (ids.length > 0 && mHasFlashlight) ? ids[0] : null;
+     }
+ 
+     private void dispatchModeChanged(boolean enabled) {

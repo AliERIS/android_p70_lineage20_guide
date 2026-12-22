@@ -1,0 +1,17 @@
+diff --git a/system/gd/hci/controller.cc b/system/gd/hci/controller.cc
+index 10023e3..fc52451 100644
+--- a/system/gd/hci/controller.cc
++++ b/system/gd/hci/controller.cc
+@@ -280,6 +280,12 @@ struct Controller::impl {
+     auto complete_view = ReadLocalExtendedFeaturesCompleteView::Create(view);
+     ASSERT(complete_view.IsValid());
+     ErrorCode status = complete_view.GetStatus();
++    if (status != ErrorCode::SUCCESS && !extended_lmp_features_array_.empty()) {
++      LOG_WARN("Extended features page query returned status 0x%02hhx (%s); stopping",
++               status, ErrorCodeText(status).c_str());
++      promise.set_value();
++      return;
++    }
+     ASSERT_LOG(status == ErrorCode::SUCCESS, "Status 0x%02hhx, %s", status, ErrorCodeText(status).c_str());
+     uint8_t page_number = complete_view.GetPageNumber();
+     extended_lmp_features_array_.push_back(complete_view.GetExtendedLmpFeatures());

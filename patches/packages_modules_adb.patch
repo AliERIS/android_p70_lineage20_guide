@@ -1,0 +1,166 @@
+diff --git a/adb.h b/adb.h
+index 9dfaf3e..a3b0945 100644
+--- a/adb.h
++++ b/adb.h
+@@ -212,6 +212,7 @@ extern const char* adb_device_banner;
+ #define ABB_ARG_DELIMETER ('\0')
+ 
+ #if !ADB_HOST
++#define USB_ADB_PATH "/dev/android_adb"
+ #define USB_FFS_ADB_PATH "/dev/usb-ffs/adb/"
+ #define USB_FFS_ADB_EP(x) USB_FFS_ADB_PATH #x
+ 
+diff --git a/daemon/main.cpp b/daemon/main.cpp
+index 3280ac7..33da620 100644
+--- a/daemon/main.cpp
++++ b/daemon/main.cpp
+@@ -244,7 +244,8 @@ int adbd_main(int server_port) {
+     bool is_usb = false;
+ 
+ #if defined(__ANDROID__)
+-    if (access(USB_FFS_ADB_EP0, F_OK) == 0) {
++    if (access(USB_FFS_ADB_EP0, F_OK) == 0 || access(USB_ADB_PATH, F_OK) == 0 ||
++        access("/dev/android", F_OK) == 0) {
+         // Listen on USB.
+         usb_init();
+         is_usb = true;
+diff --git a/daemon/usb.cpp b/daemon/usb.cpp
+index 6c3f735..7e898b0 100644
+--- a/daemon/usb.cpp
++++ b/daemon/usb.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <future>
+ #include <memory>
+ #include <mutex>
+@@ -770,6 +771,127 @@ static void usb_ffs_open_thread() {
+     }
+ }
+ 
++class UsbLegacyAdbConnection : public BlockingConnection {
++  public:
++    UsbLegacyAdbConnection(unique_fd adb_fd, std::promise<void> destruction_notifier)
++        : adb_fd_(std::move(adb_fd)),
++          destruction_notifier_(std::move(destruction_notifier)) {
++        dummy_fd_.reset(adb_open("/dev/null", O_RDWR | O_CLOEXEC));
++        CHECK_NE(-1, dummy_fd_.get());
++    }
++
++    ~UsbLegacyAdbConnection() override {
++        Close();
++        adb_fd_.reset();
++        dummy_fd_.reset();
++        destruction_notifier_.set_value();
++    }
++
++    bool Read(apacket* packet) override final {
++        if (!ReadFully(&packet->msg, sizeof(amessage))) {
++            return false;
++        }
++        if (packet->msg.data_length > MAX_PAYLOAD) {
++            return false;
++        }
++        packet->payload.resize(packet->msg.data_length);
++        if (packet->msg.data_length > 0 &&
++            !ReadFully(packet->payload.data(), packet->msg.data_length)) {
++            return false;
++        }
++        return true;
++    }
++
++    bool Write(apacket* packet) override final {
++        if (!WriteFully(&packet->msg, sizeof(packet->msg))) {
++            return false;
++        }
++        if (packet->msg.data_length > 0 &&
++            !WriteFully(packet->payload.data(), packet->msg.data_length)) {
++            return false;
++        }
++        return true;
++    }
++
++    bool DoTlsHandshake(RSA*, std::string*) override final { return false; }
++
++    void Close() override final {
++        if (!closed_.exchange(true) && adb_fd_.get() >= 0 && dummy_fd_.get() >= 0) {
++            TEMP_FAILURE_RETRY(dup2(dummy_fd_.get(), adb_fd_.get()));
++        }
++    }
++
++    void Reset() override final { Close(); }
++
++  private:
++    bool ReadFully(void* data, size_t len) {
++        char* buf = static_cast<char*>(data);
++        while (len > 0) {
++            if (closed_.load()) return false;
++            int chunk = static_cast<int>(std::min<size_t>(4096, len));
++            int n = unix_read(adb_fd_.get(), buf, chunk);
++            if (n <= 0 || closed_.load()) return false;
++            buf += n;
++            len -= n;
++        }
++        return true;
++    }
++
++    bool WriteFully(const void* data, size_t len) {
++        const char* buf = static_cast<const char*>(data);
++        while (len > 0) {
++            if (closed_.load()) return false;
++            int chunk = static_cast<int>(std::min<size_t>(4096, len));
++            int n = unix_write(adb_fd_.get(), buf, chunk);
++            if (n != chunk || closed_.load()) return false;
++            buf += n;
++            len -= n;
++        }
++        return true;
++    }
++
++    unique_fd adb_fd_;
++    unique_fd dummy_fd_;
++    std::atomic<bool> closed_{false};
++    std::promise<void> destruction_notifier_;
++};
++
++static void usb_legacy_adb_open_thread() {
++    adb_thread_setname("usb legacy adb open");
++
++    // Keep /dev/android_adb_enable open so the legacy f_adb gadget driver stays enabled.
++    static int adb_enable_fd = unix_open("/dev/android_adb_enable", O_RDWR | O_CLOEXEC);
++    if (adb_enable_fd < 0) {
++        PLOG(WARNING) << "failed to open /dev/android_adb_enable";
++    }
++
++    while (true) {
++        int fd = unix_open(USB_ADB_PATH, O_RDWR | O_CLOEXEC);
++        if (fd < 0) {
++            fd = unix_open("/dev/android", O_RDWR | O_CLOEXEC);
++        }
++        if (fd < 0) {
++            std::this_thread::sleep_for(1s);
++            continue;
++        }
++
++        atransport* transport = new atransport();
++        transport->serial = "UsbLegacyAdb";
++        std::promise<void> destruction_notifier;
++        std::future<void> future = destruction_notifier.get_future();
++        transport->SetConnection(std::make_unique<BlockingConnectionAdapter>(
++                std::make_unique<UsbLegacyAdbConnection>(
++                        unique_fd(fd), std::move(destruction_notifier))));
++        register_transport(transport);
++        future.wait();
++    }
++}
++
+ void usb_init() {
++    if (access(USB_FFS_ADB_EP0, F_OK) != 0 &&
++        (access(USB_ADB_PATH, F_OK) == 0 || access("/dev/android", F_OK) == 0)) {
++        std::thread(usb_legacy_adb_open_thread).detach();
++        return;
++    }
+     std::thread(usb_ffs_open_thread).detach();
+ }

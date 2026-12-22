@@ -1,0 +1,49 @@
+diff --git a/src/com/android/camera/one/config/OneCameraFeatureConfigCreator.java b/src/com/android/camera/one/config/OneCameraFeatureConfigCreator.java
+index dc7f900..7e94c74 100644
+--- a/src/com/android/camera/one/config/OneCameraFeatureConfigCreator.java
++++ b/src/com/android/camera/one/config/OneCameraFeatureConfigCreator.java
+@@ -40,8 +40,8 @@ public class OneCameraFeatureConfigCreator {
+      */
+     public static OneCameraFeatureConfig createDefault(ContentResolver contentResolver,
+             MemoryManager memoryManager) {
+-        // Enable CaptureModule on all M devices.
+-        boolean useCaptureModule = true;
++        boolean useCaptureModule =
++                com.android.camera.one.v2.Camera2OneCameraManagerImpl.create().isPresent();
+         Log.i(TAG, "CaptureModule? " + useCaptureModule);
+ 
+         // HDR+ has multiple levels of support.
+diff --git a/src/com/android/camera/one/v2/Camera2OneCameraManagerImpl.java b/src/com/android/camera/one/v2/Camera2OneCameraManagerImpl.java
+index d1e0b5b..f7c190c 100644
+--- a/src/com/android/camera/one/v2/Camera2OneCameraManagerImpl.java
++++ b/src/com/android/camera/one/v2/Camera2OneCameraManagerImpl.java
+@@ -54,8 +54,14 @@ public class Camera2OneCameraManagerImpl implements OneCameraManager {
+         CameraManager cameraManager;
+         try {
+             cameraManager = AndroidServices.instance().provideCameraManager();
+-        } catch (IllegalStateException ex) {
+-            Log.e(TAG, "camera2.CameraManager is not available.");
++            String[] ids = cameraManager.getCameraIdList();
++            if (ids == null || ids.length == 0) {
++                return Optional.absent();
++            }
++            // HAL1 devices expose IDs but do not implement Camera2 characteristics.
++            cameraManager.getCameraCharacteristics(ids[0]);
++        } catch (IllegalStateException | CameraAccessException | IllegalArgumentException ex) {
++            Log.e(TAG, "camera2.CameraManager is not available.", ex);
+             return Optional.absent();
+         }
+         Camera2OneCameraManagerImpl hardwareManager =
+diff --git a/src/com/android/camera/one/v2/Camera2OneCameraOpenerImpl.java b/src/com/android/camera/one/v2/Camera2OneCameraOpenerImpl.java
+index 3529310..57a21cb 100644
+--- a/src/com/android/camera/one/v2/Camera2OneCameraOpenerImpl.java
++++ b/src/com/android/camera/one/v2/Camera2OneCameraOpenerImpl.java
+@@ -63,7 +63,7 @@ public class Camera2OneCameraOpenerImpl implements OneCameraOpener {
+             Context context,
+             ActiveCameraDeviceTracker activeCameraDeviceTracker,
+             DisplayMetrics displayMetrics) {
+-        if (!ApiHelper.HAS_CAMERA_2_API) {
++        if (!ApiHelper.HAS_CAMERA_2_API || !Camera2OneCameraManagerImpl.create().isPresent()) {
+             return Optional.absent();
+         }
+         CameraManager cameraManager;

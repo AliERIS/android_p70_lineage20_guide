@@ -1,0 +1,32 @@
+diff --git a/src/com/android/networkstack/netlink/TcpInfo.java b/src/com/android/networkstack/netlink/TcpInfo.java
+index 31a408f..dec6429 100644
+--- a/src/com/android/networkstack/netlink/TcpInfo.java
++++ b/src/com/android/networkstack/netlink/TcpInfo.java
+@@ -139,6 +139,10 @@ public class TcpInfo {
+     /** Parse a TcpInfo from a giving ByteBuffer with a specific length. */
+     @Nullable
+     public static TcpInfo parse(@NonNull ByteBuffer bytes, int infolen) {
++        if (infolen < SEGS_IN_OFFSET + Field.SEGS_IN.size) {
++            // Older kernels (e.g. Linux 3.10) return a 104-byte struct tcp_info without segs_in.
++            return null;
++        }
+         try {
+             return new TcpInfo(bytes, infolen);
+         } catch (BufferUnderflowException | BufferOverflowException | IllegalArgumentException
+diff --git a/src/com/android/networkstack/netlink/TcpSocketTracker.java b/src/com/android/networkstack/netlink/TcpSocketTracker.java
+index 9cc2d60..ecbf982 100644
+--- a/src/com/android/networkstack/netlink/TcpSocketTracker.java
++++ b/src/com/android/networkstack/netlink/TcpSocketTracker.java
+@@ -304,7 +304,12 @@ public class TcpSocketTracker {
+                     new RoutingAttribute(bytes.getShort(), bytes.getShort());
+             final short dataLen = rtattr.getDataLength();
+             if (rtattr.rtaType == RoutingAttribute.INET_DIAG_INFO) {
++                final int posBefore = bytes.position();
+                 tcpInfo = TcpInfo.parse(bytes, dataLen);
++                if (tcpInfo == null) {
++                    bytes.position(posBefore);
++                    skipRemainingAttributesBytesAligned(bytes, dataLen);
++                }
+             } else if (rtattr.rtaType == RoutingAttribute.INET_DIAG_MARK) {
+                 mark = bytes.getInt();
+             } else {

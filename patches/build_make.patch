@@ -1,0 +1,13 @@
+diff --git a/core/binary.mk b/core/binary.mk
+index c86db39..25b55fb 100644
+--- a/core/binary.mk
++++ b/core/binary.mk
+@@ -1615,7 +1615,7 @@ ifeq ($(my_use_clang_lld),true)
+     my_target_global_ldflags += -Wl,--pack-dyn-relocs=none
+   endif
+ else
+-  my_target_global_ldflags := $($(LOCAL_2ND_ARCH_VAR_PREFIX)CLANG_$(my_prefix)GLOBAL_LDFLAGS)
++  my_target_global_ldflags := $(filter-out -Wl$(comma)-z$(comma)separate-code,$($(LOCAL_2ND_ARCH_VAR_PREFIX)CLANG_$(my_prefix)GLOBAL_LDFLAGS)) -fuse-ld=gold
+ endif # my_use_clang_lld
+ 
+ my_target_triple := $($(LOCAL_2ND_ARCH_VAR_PREFIX)CLANG_$(my_prefix)TRIPLE)

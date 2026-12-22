@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <project path="device/lenovo/p70" name="AliERIS/android_device_lenovo_p70" remote="github" revision="lineage-20.0" />
+  <project path="vendor/lenovo/p70" name="AliERIS/proprietary_vendor_lenovo_p70" remote="github" revision="lineage-20.0" />
+  <project path="hardware/lenovo/p70" name="AliERIS/android_hardware_lenovo_p70" remote="github" revision="lineage-20.0" />
+  <project path="kernel/lenovo/p70" name="AliERIS/android_kernel_lenovo_pisety" remote="github" revision="lineage-20.0" />
+</manifest>

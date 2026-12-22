@@ -1,0 +1,720 @@
+diff --git a/libs/binder/Parcel.cpp b/libs/binder/Parcel.cpp
+index ed0bca2..e93b0ad 100644
+--- a/libs/binder/Parcel.cpp
++++ b/libs/binder/Parcel.cpp
+@@ -77,11 +77,11 @@ static size_t pad_size(size_t s) {
+ 
+ namespace android {
+ 
+-// many things compile this into prebuilts on the stack
++// many things compile this into prebuilts on the stack (packed for Oreo/Pie MTK blobs)
+ #ifdef __LP64__
+-static_assert(sizeof(Parcel) == 120);
++static_assert(sizeof(Parcel) == 104);
+ #else
+-static_assert(sizeof(Parcel) == 60);
++static_assert(sizeof(Parcel) == 52);
+ #endif
+ 
+ static std::atomic<size_t> gParcelGlobalAllocCount;
+@@ -2676,6 +2676,8 @@ void Parcel::initState()
+     mOwner = nullptr;
+     mWorkSourceRequestHeaderPosition = 0;
+     mRequestHeaderPresent = false;
++    static_assert(sizeof(Parcel) == (sizeof(void*) == 8 ? 104 : 52),
++                  "Keep Parcel size compatible with Oreo/Pie vendor blobs");
+ 
+     // racing multiple init leads only to multiple identical write
+     if (gMaxFds == 0) {
+@@ -2691,8 +2693,10 @@ void Parcel::initState()
+ }
+ 
+ void Parcel::scanForFds() const {
+-    status_t status = hasFileDescriptorsInRange(0, dataSize(), &mHasFds);
++    bool hasFds = false;
++    status_t status = hasFileDescriptorsInRange(0, dataSize(), &hasFds);
+     ALOGE_IF(status != NO_ERROR, "Error %d calling hasFileDescriptorsInRange()", status);
++    mHasFds = hasFds;
+     mFdsKnown = true;
+ }
+ 
+diff --git a/libs/binder/include/binder/Parcel.h b/libs/binder/include/binder/Parcel.h
+index 1b3b6f7..4748fcb 100644
+--- a/libs/binder/include/binder/Parcel.h
++++ b/libs/binder/include/binder/Parcel.h
+@@ -1255,19 +1255,13 @@ private:
+     size_t              mObjectsSize;
+     size_t              mObjectsCapacity;
+     mutable size_t      mNextObjectHint;
+-    mutable bool        mObjectsSorted;
+-
+-    mutable bool        mRequestHeaderPresent;
+-
+-    mutable size_t      mWorkSourceRequestHeaderPosition;
+-
+-    mutable bool        mFdsKnown;
+-    mutable bool        mHasFds;
+-    bool                mAllowFds;
+-
+-    // if this parcelable is involved in a secure transaction, force the
+-    // data to be overridden with zero when deallocated
+-    mutable bool        mDeallocZero;
++    mutable uint32_t    mObjectsSorted : 1;
++    mutable uint32_t    mFdsKnown : 1;
++    mutable uint32_t    mHasFds : 1;
++    uint32_t            mAllowFds : 1;
++    mutable uint32_t    mDeallocZero : 1;
++    mutable uint32_t    mRequestHeaderPresent : 1;
++    mutable uint32_t    mWorkSourceRequestHeaderPosition : 26;
+ 
+     release_func        mOwner;
+ 
+diff --git a/libs/gui/BufferItemConsumer.cpp b/libs/gui/BufferItemConsumer.cpp
+index f50bc20..d5db90c 100644
+--- a/libs/gui/BufferItemConsumer.cpp
++++ b/libs/gui/BufferItemConsumer.cpp
+@@ -47,6 +47,18 @@ BufferItemConsumer::BufferItemConsumer(
+     }
+ }
+ 
++BufferItemConsumer::BufferItemConsumer(
++        const sp<IGraphicBufferConsumer>& consumer, uint32_t consumerUsage,
++        int bufferCount, bool controlledByApp) :
++    BufferItemConsumer(consumer, static_cast<uint64_t>(consumerUsage),
++            bufferCount, controlledByApp)
++{
++}
++
++void BufferItemConsumer::setName(const String8& name) {
++    ConsumerBase::setName(name);
++}
++
+ BufferItemConsumer::~BufferItemConsumer() {}
+ 
+ void BufferItemConsumer::setBufferFreedListener(
+diff --git a/libs/gui/BufferQueue.cpp b/libs/gui/BufferQueue.cpp
+index c1d92a2..6d02b33 100644
+--- a/libs/gui/BufferQueue.cpp
++++ b/libs/gui/BufferQueue.cpp
+@@ -127,6 +127,12 @@ void BufferQueue::createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
+     *outConsumer = consumer;
+ }
+ 
++void BufferQueue::createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
++        sp<IGraphicBufferConsumer>* outConsumer,
++        const sp<IGraphicBufferAlloc>& /* allocator */) {
++    createBufferQueue(outProducer, outConsumer, false);
++}
++
+ #ifndef NO_BUFFERHUB
+ void BufferQueue::createBufferHubQueue(sp<IGraphicBufferProducer>* outProducer,
+                                        sp<IGraphicBufferConsumer>* outConsumer) {
+diff --git a/libs/gui/SurfaceComposerClient.cpp b/libs/gui/SurfaceComposerClient.cpp
+index 05beb07..dab394a 100644
+--- a/libs/gui/SurfaceComposerClient.cpp
++++ b/libs/gui/SurfaceComposerClient.cpp
+@@ -1108,6 +1108,10 @@ sp<IBinder> SurfaceComposerClient::getInternalDisplayToken() {
+     return instance.getInternalDisplayToken();
+ }
+ 
++sp<IBinder> SurfaceComposerClient::getBuiltInDisplay(int32_t id) {
++    return id == 0 ? getInternalDisplayToken() : nullptr;
++}
++
+ void SurfaceComposerClient::Transaction::setAnimationTransaction() {
+     mAnimation = true;
+ }
+diff --git a/libs/gui/include/gui/BufferItemConsumer.h b/libs/gui/include/gui/BufferItemConsumer.h
+index a905610..e633128 100644
+--- a/libs/gui/include/gui/BufferItemConsumer.h
++++ b/libs/gui/include/gui/BufferItemConsumer.h
+@@ -54,6 +54,11 @@ class BufferItemConsumer: public ConsumerBase
+     BufferItemConsumer(const sp<IGraphicBufferConsumer>& consumer,
+             uint64_t consumerUsage, int bufferCount = DEFAULT_MAX_BUFFERS,
+             bool controlledByApp = false);
++    BufferItemConsumer(const sp<IGraphicBufferConsumer>& consumer,
++            uint32_t consumerUsage, int bufferCount,
++            bool controlledByApp);
++
++    void setName(const String8& name);
+ 
+     ~BufferItemConsumer() override;
+ 
+diff --git a/libs/gui/include/gui/BufferQueue.h b/libs/gui/include/gui/BufferQueue.h
+index 91f80d2..db37203 100644
+--- a/libs/gui/include/gui/BufferQueue.h
++++ b/libs/gui/include/gui/BufferQueue.h
+@@ -25,6 +25,8 @@
+ 
+ namespace android {
+ 
++class IGraphicBufferAlloc;
++
+ class BufferQueue {
+ public:
+     // BufferQueue will keep track of at most this value of buffers.
+@@ -82,6 +84,10 @@ public:
+             sp<IGraphicBufferConsumer>* outConsumer,
+             bool consumerIsSurfaceFlinger = false);
+ 
++    static void createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
++            sp<IGraphicBufferConsumer>* outConsumer,
++            const sp<IGraphicBufferAlloc>& allocator);
++
+ #ifndef NO_BUFFERHUB
+     // Creates an IGraphicBufferProducer and IGraphicBufferConsumer pair backed by BufferHub.
+     static void createBufferHubQueue(sp<IGraphicBufferProducer>* outProducer,
+diff --git a/libs/gui/include/gui/SurfaceComposerClient.h b/libs/gui/include/gui/SurfaceComposerClient.h
+index 9033e17..1343191 100644
+--- a/libs/gui/include/gui/SurfaceComposerClient.h
++++ b/libs/gui/include/gui/SurfaceComposerClient.h
+@@ -364,6 +364,7 @@ public:
+     //! Get token for a physical display given its stable ID
+     static sp<IBinder> getPhysicalDisplayToken(PhysicalDisplayId displayId);
+     static sp<IBinder> getInternalDisplayToken();
++    static sp<IBinder> getBuiltInDisplay(int32_t id);
+ 
+     static status_t enableVSyncInjections(bool enable);
+ 
+diff --git a/libs/renderengine/gl/GLESRenderEngine.cpp b/libs/renderengine/gl/GLESRenderEngine.cpp
+index 6dc01b9..a70d837 100644
+--- a/libs/renderengine/gl/GLESRenderEngine.cpp
++++ b/libs/renderengine/gl/GLESRenderEngine.cpp
+@@ -946,6 +946,10 @@ status_t GLESRenderEngine::bindFrameBuffer(Framebuffer* framebuffer) {
+     ATRACE_CALL();
+     GLFramebuffer* glFramebuffer = static_cast<GLFramebuffer*>(framebuffer);
+     EGLImageKHR eglImage = glFramebuffer->getEGLImage();
++    if (eglImage == EGL_NO_IMAGE_KHR) {
++        ALOGE("bindFrameBuffer: EGL_NO_IMAGE_KHR");
++        return BAD_VALUE;
++    }
+     uint32_t textureName = glFramebuffer->getTextureName();
+     uint32_t framebufferName = glFramebuffer->getFramebufferName();
+ 
+@@ -1044,6 +1048,9 @@ void GLESRenderEngine::useProtectedContext(bool useProtectedContext) {
+ EGLImageKHR GLESRenderEngine::createFramebufferImageIfNeeded(ANativeWindowBuffer* nativeBuffer,
+                                                              bool isProtected,
+                                                              bool useFramebufferCache) {
++    if (!nativeBuffer || !nativeBuffer->handle) {
++        return EGL_NO_IMAGE_KHR;
++    }
+     sp<GraphicBuffer> graphicBuffer = GraphicBuffer::from(nativeBuffer);
+     if (useFramebufferCache) {
+         std::lock_guard<std::mutex> lock(mFramebufferImageCacheMutex);
+diff --git a/libs/ui/Fence.cpp b/libs/ui/Fence.cpp
+index cc96f83..3933576 100644
+--- a/libs/ui/Fence.cpp
++++ b/libs/ui/Fence.cpp
+@@ -45,6 +45,8 @@ Fence::Fence(base::unique_fd fenceFd) :
+     mFenceFd(std::move(fenceFd)) {
+ }
+ 
++Fence::~Fence() = default;
++
+ status_t Fence::wait(int timeout) {
+     ATRACE_CALL();
+     if (mFenceFd == -1) {
+diff --git a/libs/ui/GraphicBuffer.cpp b/libs/ui/GraphicBuffer.cpp
+index 3732fee..ece966b 100644
+--- a/libs/ui/GraphicBuffer.cpp
++++ b/libs/ui/GraphicBuffer.cpp
+@@ -75,12 +75,39 @@ GraphicBuffer::GraphicBuffer()
+ }
+ 
+ // deprecated
++GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
++        PixelFormat inFormat, uint32_t inUsage)
++    : GraphicBuffer(inWidth, inHeight, inFormat, 1, static_cast<uint64_t>(inUsage), "<Unknown>")
++{
++}
++
+ GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
+         PixelFormat inFormat, uint32_t inUsage, std::string requestorName)
+     : GraphicBuffer(inWidth, inHeight, inFormat, 1, static_cast<uint64_t>(inUsage), requestorName)
+ {
+ }
+ 
++// deprecated 7-arg overload for legacy MTK camera blobs (libcam_utils.so)
++GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
++        PixelFormat inFormat, uint32_t inUsage, uint32_t inStride,
++        native_handle_t* inHandle, bool keepOwnership)
++    : GraphicBuffer(inWidth, inHeight, inFormat, 1, inUsage, inStride,
++            inHandle, keepOwnership)
++{
++}
++
++// deprecated ANativeWindowBuffer overload for legacy MTK camera blobs (libmmsdkservice.feature.so)
++GraphicBuffer::GraphicBuffer(ANativeWindowBuffer* buffer, bool keepOwnership)
++    : GraphicBuffer(buffer->handle, keepOwnership ? TAKE_HANDLE : WRAP_HANDLE,
++            static_cast<uint32_t>(buffer->width),
++            static_cast<uint32_t>(buffer->height),
++            buffer->format,
++            static_cast<uint32_t>(buffer->layerCount),
++            buffer->usage,
++            static_cast<uint32_t>(buffer->stride))
++{
++}
++
+ GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
+                              uint32_t inLayerCount, uint64_t inUsage, std::string requestorName)
+       : GraphicBuffer() {
+@@ -238,6 +265,10 @@ status_t GraphicBuffer::initWithHandle(const native_handle_t* inHandle, HandleWr
+     return NO_ERROR;
+ }
+ 
++status_t GraphicBuffer::lock(uint32_t inUsage, void** vaddr) {
++    return lock(inUsage, vaddr, nullptr, nullptr);
++}
++
+ status_t GraphicBuffer::lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel,
+                              int32_t* outBytesPerStride) {
+     const Rect lockBounds(width, height);
+diff --git a/libs/ui/GraphicBufferMapper.cpp b/libs/ui/GraphicBufferMapper.cpp
+index a98e697..6a778dc 100644
+--- a/libs/ui/GraphicBufferMapper.cpp
++++ b/libs/ui/GraphicBufferMapper.cpp
+@@ -124,6 +124,11 @@ status_t GraphicBufferMapper::freeBuffer(buffer_handle_t handle)
+     return NO_ERROR;
+ }
+ 
++status_t GraphicBufferMapper::lock(buffer_handle_t handle, uint32_t usage, const Rect& bounds,
++                                   void** vaddr) {
++    return lockAsync(handle, usage, bounds, vaddr, -1, nullptr, nullptr);
++}
++
+ status_t GraphicBufferMapper::lock(buffer_handle_t handle, uint32_t usage, const Rect& bounds,
+                                    void** vaddr, int32_t* outBytesPerPixel,
+                                    int32_t* outBytesPerStride) {
+diff --git a/libs/ui/Region.cpp b/libs/ui/Region.cpp
+index e01309b..a461305 100644
+--- a/libs/ui/Region.cpp
++++ b/libs/ui/Region.cpp
+@@ -67,20 +67,19 @@ const Region Region::INVALID_REGION(Rect::INVALID_RECT);
+ // ----------------------------------------------------------------------------
+ 
+ Region::Region() {
+-    mStorage.push_back(Rect(0, 0));
++    mStorage.add(Rect(0, 0));
+ }
+ 
+ Region::Region(const Region& rhs)
++    : mStorage(rhs.mStorage)
+ {
+-    mStorage.clear();
+-    mStorage.insert(mStorage.begin(), rhs.mStorage.begin(), rhs.mStorage.end());
+ #if defined(VALIDATE_REGIONS)
+     validate(rhs, "rhs copy-ctor");
+ #endif
+ }
+ 
+ Region::Region(const Rect& rhs) {
+-    mStorage.push_back(rhs);
++    mStorage.add(rhs);
+ }
+ 
+ Region::~Region()
+@@ -101,7 +100,7 @@ Region::~Region()
+  * final, correctly ordered region buffer. Each rectangle will be compared with the span directly
+  * above it, and subdivided to resolve any remaining T-junctions.
+  */
+-static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, FatVector<Rect>& dst,
++static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, Vector<Rect>& dst,
+                                            int spanDirection) {
+     dst.clear();
+ 
+@@ -110,7 +109,7 @@ static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, F
+ 
+     // add first span immediately
+     do {
+-        dst.push_back(*current);
++        dst.add(*current);
+         current--;
+     } while (current->top == lastTop && current >= begin);
+ 
+@@ -148,12 +147,12 @@ static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, F
+                 if (prev.right <= left) break;
+ 
+                 if (prev.right > left && prev.right < right) {
+-                    dst.push_back(Rect(prev.right, top, right, bottom));
++                    dst.add(Rect(prev.right, top, right, bottom));
+                     right = prev.right;
+                 }
+ 
+                 if (prev.left > left && prev.left < right) {
+-                    dst.push_back(Rect(prev.left, top, right, bottom));
++                    dst.add(Rect(prev.left, top, right, bottom));
+                     right = prev.left;
+                 }
+ 
+@@ -167,12 +166,12 @@ static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, F
+                 if (prev.left >= right) break;
+ 
+                 if (prev.left > left && prev.left < right) {
+-                    dst.push_back(Rect(left, top, prev.left, bottom));
++                    dst.add(Rect(left, top, prev.left, bottom));
+                     left = prev.left;
+                 }
+ 
+                 if (prev.right > left && prev.right < right) {
+-                    dst.push_back(Rect(left, top, prev.right, bottom));
++                    dst.add(Rect(left, top, prev.right, bottom));
+                     left = prev.right;
+                 }
+                 // if an entry in the previous span is too far left, nothing further right in the
+@@ -184,7 +183,7 @@ static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, F
+         }
+ 
+         if (left < right) {
+-            dst.push_back(Rect(left, top, right, bottom));
++            dst.add(Rect(left, top, right, bottom));
+         }
+ 
+         current--;
+@@ -202,13 +201,13 @@ Region Region::createTJunctionFreeRegion(const Region& r) {
+     if (r.isEmpty()) return r;
+     if (r.isRect()) return r;
+ 
+-    FatVector<Rect> reversed;
++    Vector<Rect> reversed;
+     reverseRectsResolvingJunctions(r.begin(), r.end(), reversed, direction_RTL);
+ 
+     Region outputRegion;
+-    reverseRectsResolvingJunctions(reversed.data(), reversed.data() + reversed.size(),
++    reverseRectsResolvingJunctions(reversed.begin(), reversed.end(),
+                                    outputRegion.mStorage, direction_LTR);
+-    outputRegion.mStorage.push_back(
++    outputRegion.mStorage.add(
+             r.getBounds()); // to make region valid, mStorage must end with bounds
+ 
+ #if defined(VALIDATE_REGIONS)
+@@ -224,13 +223,7 @@ Region& Region::operator = (const Region& rhs)
+     validate(*this, "this->operator=");
+     validate(rhs, "rhs.operator=");
+ #endif
+-    if (this == &rhs) {
+-        // Already equal to itself
+-        return *this;
+-    }
+-
+-    mStorage.clear();
+-    mStorage.insert(mStorage.begin(), rhs.mStorage.begin(), rhs.mStorage.end());
++    mStorage = rhs.mStorage;
+     return *this;
+ }
+ 
+@@ -239,7 +232,7 @@ Region& Region::makeBoundsSelf()
+     if (mStorage.size() >= 2) {
+         const Rect bounds(getBounds());
+         mStorage.clear();
+-        mStorage.push_back(bounds);
++        mStorage.add(bounds);
+     }
+     return *this;
+ }
+@@ -263,25 +256,25 @@ bool Region::contains(int x, int y) const {
+ void Region::clear()
+ {
+     mStorage.clear();
+-    mStorage.push_back(Rect(0, 0));
++    mStorage.add(Rect(0, 0));
+ }
+ 
+ void Region::set(const Rect& r)
+ {
+     mStorage.clear();
+-    mStorage.push_back(r);
++    mStorage.add(r);
+ }
+ 
+ void Region::set(int32_t w, int32_t h)
+ {
+     mStorage.clear();
+-    mStorage.push_back(Rect(w, h));
++    mStorage.add(Rect(w, h));
+ }
+ 
+ void Region::set(uint32_t w, uint32_t h)
+ {
+     mStorage.clear();
+-    mStorage.push_back(Rect(w, h));
++    mStorage.add(Rect(w, h));
+ }
+ 
+ bool Region::isTriviallyEqual(const Region& region) const {
+@@ -307,7 +300,8 @@ bool Region::hasSameRects(const Region& other) const {
+ void Region::addRectUnchecked(int l, int t, int r, int b)
+ {
+     Rect rect(l,t,r,b);
+-    mStorage.insert(mStorage.end() - 1, rect);
++    size_t where = mStorage.size() - 1;
++    mStorage.insertAt(rect, where, 1);
+ }
+ 
+ // ----------------------------------------------------------------------------
+@@ -365,7 +359,7 @@ Region& Region::translateSelf(int x, int y) {
+ 
+ Region& Region::scaleSelf(float sx, float sy) {
+     size_t count = mStorage.size();
+-    Rect* rects = mStorage.data();
++    Rect* rects = mStorage.editArray();
+     while (count) {
+         rects->left = static_cast<int32_t>(static_cast<float>(rects->left) * sx + 0.5f);
+         rects->right = static_cast<int32_t>(static_cast<float>(rects->right) * sx + 0.5f);
+@@ -470,10 +464,10 @@ const Region Region::operation(const Region& rhs, int dx, int dy, uint32_t op) c
+ class Region::rasterizer : public region_operator<Rect>::region_rasterizer
+ {
+     Rect bounds;
+-    FatVector<Rect>& storage;
++    Vector<Rect>& storage;
+     Rect* head;
+     Rect* tail;
+-    FatVector<Rect> span;
++    Vector<Rect> span;
+     Rect* cur;
+ public:
+     explicit rasterizer(Region& reg)
+@@ -500,8 +494,8 @@ Region::rasterizer::~rasterizer()
+         flushSpan();
+     }
+     if (storage.size()) {
+-        bounds.top = storage.front().top;
+-        bounds.bottom = storage.back().bottom;
++        bounds.top = storage.itemAt(0).top;
++        bounds.bottom = storage.top().bottom;
+         if (storage.size() == 1) {
+             storage.clear();
+         }
+@@ -509,7 +503,7 @@ Region::rasterizer::~rasterizer()
+         bounds.left  = 0;
+         bounds.right = 0;
+     }
+-    storage.push_back(bounds);
++    storage.add(bounds);
+ }
+ 
+ void Region::rasterizer::operator()(const Rect& rect)
+@@ -524,15 +518,15 @@ void Region::rasterizer::operator()(const Rect& rect)
+             return;
+         }
+     }
+-    span.push_back(rect);
+-    cur = span.data() + (span.size() - 1);
++    span.add(rect);
++    cur = span.editArray() + (span.size() - 1);
+ }
+ 
+ void Region::rasterizer::flushSpan()
+ {
+     bool merge = false;
+     if (tail-head == ssize_t(span.size())) {
+-        Rect const* p = span.data();
++        Rect const* p = span.editArray();
+         Rect const* q = head;
+         if (p->top == q->bottom) {
+             merge = true;
+@@ -547,17 +541,17 @@ void Region::rasterizer::flushSpan()
+         }
+     }
+     if (merge) {
+-        const int bottom = span.front().bottom;
++        const int bottom = span[0].bottom;
+         Rect* r = head;
+         while (r != tail) {
+             r->bottom = bottom;
+             r++;
+         }
+     } else {
+-        bounds.left = min(span.front().left, bounds.left);
+-        bounds.right = max(span.back().right, bounds.right);
+-        storage.insert(storage.end(), span.begin(), span.end());
+-        tail = storage.data() + storage.size();
++        bounds.left = min(span.itemAt(0).left, bounds.left);
++        bounds.right = max(span.top().right, bounds.right);
++        storage.appendVector(span);
++        tail = storage.editArray() + storage.size();
+         head = tail - span.size();
+     }
+     span.clear();
+@@ -565,7 +559,7 @@ void Region::rasterizer::flushSpan()
+ 
+ bool Region::validate(const Region& reg, const char* name, bool silent)
+ {
+-    if (reg.mStorage.empty()) {
++    if (reg.mStorage.isEmpty()) {
+         ALOGE_IF(!silent, "%s: mStorage is empty, which is never valid", name);
+         // return immediately as the code below assumes mStorage is non-empty
+         return false;
+@@ -800,7 +794,7 @@ void Region::translate(Region& reg, int dx, int dy)
+         validate(reg, "translate (before)");
+ #endif
+         size_t count = reg.mStorage.size();
+-        Rect* rects = reg.mStorage.data();
++        Rect* rects = reg.mStorage.editArray();
+         while (count) {
+             rects->offsetBy(dx, dy);
+             rects++;
+@@ -869,7 +863,7 @@ status_t Region::unflatten(void const* buffer, size_t size) {
+             return status;
+         }
+         FlattenableUtils::advance(buffer, size, sizeof(rect));
+-        result.mStorage.push_back(rect);
++        result.mStorage.add(rect);
+     }
+ 
+ #if defined(VALIDATE_REGIONS)
+@@ -880,25 +874,24 @@ status_t Region::unflatten(void const* buffer, size_t size) {
+         ALOGE("Region::unflatten() failed, invalid region");
+         return BAD_VALUE;
+     }
+-    mStorage.clear();
+-    mStorage.insert(mStorage.begin(), result.mStorage.begin(), result.mStorage.end());
++    mStorage = result.mStorage;
+     return NO_ERROR;
+ }
+ 
+ // ----------------------------------------------------------------------------
+ 
+ Region::const_iterator Region::begin() const {
+-    return mStorage.data();
++    return mStorage.array();
+ }
+ 
+ Region::const_iterator Region::end() const {
+     // Workaround for b/77643177
+     // mStorage should never be empty, but somehow it is and it's causing
+     // an abort in ubsan
+-    if (mStorage.empty()) return mStorage.data();
++    if (mStorage.isEmpty()) return mStorage.array();
+ 
+     size_t numRects = isRect() ? 1 : mStorage.size() - 1;
+-    return mStorage.data() + numRects;
++    return mStorage.array() + numRects;
+ }
+ 
+ Rect const* Region::getArray(size_t* count) const {
+diff --git a/libs/ui/include/ui/Fence.h b/libs/ui/include/ui/Fence.h
+index 9aae145..2069676 100644
+--- a/libs/ui/include/ui/Fence.h
++++ b/libs/ui/include/ui/Fence.h
+@@ -148,7 +148,7 @@ public:
+ private:
+     // Only allow instantiation using ref counting.
+     friend class LightRefBase<Fence>;
+-    virtual ~Fence() = default;
++    virtual ~Fence();
+ 
+     // Allow mocking for unit testing
+     friend class mock::MockFence;
+diff --git a/libs/ui/include/ui/GraphicBuffer.h b/libs/ui/include/ui/GraphicBuffer.h
+index 57be686..8148948 100644
+--- a/libs/ui/include/ui/GraphicBuffer.h
++++ b/libs/ui/include/ui/GraphicBuffer.h
+@@ -141,7 +141,13 @@ public:
+             uint32_t inLayerCount, uint32_t inUsage, uint32_t inStride,
+             native_handle_t* inHandle, bool keepOwnership);
+     GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
+-            uint32_t inUsage, std::string requestorName = "<Unknown>");
++            uint32_t inUsage, uint32_t inStride,
++            native_handle_t* inHandle, bool keepOwnership);
++    GraphicBuffer(ANativeWindowBuffer* buffer, bool keepOwnership);
++    GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
++            uint32_t inUsage);
++    GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
++            uint32_t inUsage, std::string requestorName);
+ 
+     // return status
+     status_t initCheck() const;
+@@ -171,7 +177,8 @@ public:
+ 
+     // For the following two lock functions, if bytesPerStride or bytesPerPixel
+     // are unknown or variable, -1 will be returned
+-    status_t lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel = nullptr,
++    status_t lock(uint32_t inUsage, void** vaddr);
++    status_t lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel,
+                   int32_t* outBytesPerStride = nullptr);
+     status_t lock(uint32_t inUsage, const Rect& rect, void** vaddr,
+                   int32_t* outBytesPerPixel = nullptr, int32_t* outBytesPerStride = nullptr);
+diff --git a/libs/ui/include/ui/GraphicBufferMapper.h b/libs/ui/include/ui/GraphicBufferMapper.h
+index 507fa35..207bc1a 100644
+--- a/libs/ui/include/ui/GraphicBufferMapper.h
++++ b/libs/ui/include/ui/GraphicBufferMapper.h
+@@ -64,8 +64,9 @@ public:
+     void getTransportSize(buffer_handle_t handle,
+             uint32_t* outTransportNumFds, uint32_t* outTransportNumInts);
+ 
++    status_t lock(buffer_handle_t handle, uint32_t usage, const Rect& bounds, void** vaddr);
+     status_t lock(buffer_handle_t handle, uint32_t usage, const Rect& bounds, void** vaddr,
+-                  int32_t* outBytesPerPixel = nullptr, int32_t* outBytesPerStride = nullptr);
++                  int32_t* outBytesPerPixel, int32_t* outBytesPerStride = nullptr);
+ 
+     status_t lockYCbCr(buffer_handle_t handle,
+             uint32_t usage, const Rect& bounds, android_ycbcr *ycbcr);
+diff --git a/libs/ui/include/ui/Region.h b/libs/ui/include/ui/Region.h
+index 927c334..75f46d9 100644
+--- a/libs/ui/include/ui/Region.h
++++ b/libs/ui/include/ui/Region.h
+@@ -21,14 +21,14 @@
+ #include <sys/types.h>
+ #include <ostream>
+ 
++#include <utils/Vector.h>
++
+ #include <math/HashCombine.h>
+ #include <ui/Rect.h>
+ #include <utils/Flattenable.h>
+ 
+ #include <android-base/macros.h>
+ 
+-#include "FatVector.h"
+-
+ #include <string>
+ 
+ namespace android {
+@@ -181,7 +181,7 @@ private:
+     // with an extra Rect as the last element which is set to the
+     // bounds of the region. However, if the region is
+     // a simple Rect then mStorage contains only that rect.
+-    FatVector<Rect> mStorage;
++    Vector<Rect> mStorage;
+ };
+ 
+ 
+diff --git a/services/gpuservice/gpuwork/GpuWork.cpp b/services/gpuservice/gpuwork/GpuWork.cpp
+index 974ae38..303aa56 100644
+--- a/services/gpuservice/gpuwork/GpuWork.cpp
++++ b/services/gpuservice/gpuwork/GpuWork.cpp
+@@ -118,6 +118,11 @@ GpuWork::~GpuWork() {
+ }
+ 
+ void GpuWork::initialize() {
++    if (access("/sys/fs/bpf/map_gpu_work_gpu_work_map", F_OK) != 0) {
++        ALOGI("BPF gpu_work map not present, skipping GpuWork initialization");
++        return;
++    }
++
+     // Make sure BPF programs are loaded.
+     bpf::waitForProgsLoaded();
+ 
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 96b85d1..7f2f171 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -6688,13 +6688,14 @@ ftl::SharedFuture<FenceResult> SurfaceFlinger::captureScreenCommon(
+                                              static_cast<android_pixel_format>(reqPixelFormat),
+                                              1 /* layerCount */, usage, "screenshot");
+ 
+-    const status_t bufferStatus = buffer->initCheck();
+-    if (bufferStatus != OK) {
++    if (buffer == nullptr || buffer->initCheck() != OK || buffer->handle == nullptr) {
+         // Animations may end up being really janky, but don't crash here.
+         // Otherwise an irreponsible process may cause an SF crash by allocating
+         // too much.
+-        ALOGE("%s: Buffer failed to allocate: %d", __func__, bufferStatus);
+-        return ftl::yield<FenceResult>(base::unexpected(bufferStatus)).share();
++        ALOGE("%s: Buffer failed to allocate: %d", __func__,
++              buffer ? buffer->initCheck() : NO_MEMORY);
++        return ftl::yield<FenceResult>(base::unexpected(buffer ? buffer->initCheck() : NO_MEMORY))
++                .share();
+     }
+     const std::shared_ptr<renderengine::ExternalTexture> texture = std::make_shared<
+             renderengine::impl::ExternalTexture>(buffer, getRenderEngine(),

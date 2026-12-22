@@ -1,0 +1,54 @@
+diff --git a/audio/include/system/audio.h b/audio/include/system/audio.h
+index f359600..565ca83 100644
+--- a/audio/include/system/audio.h
++++ b/audio/include/system/audio.h
+@@ -660,7 +660,9 @@ struct audio_port_config {
+     audio_channel_mask_t     channel_mask; /* channel mask if applicable */
+     audio_format_t           format;       /* format if applicable */
+     struct audio_gain_config gain;         /* gain to apply if applicable */
++#if !defined(AUDIO_NO_SYSTEM_DECLARATIONS) && !defined(AUDIO_NO_HAL_SYSTEM_PORT_FIELDS)
+     union audio_io_flags     flags;        /* HW_AV_SYNC, DIRECT, ... */
++#endif
+     union {
+         struct audio_port_config_device_ext  device;  /* device specific info */
+         struct audio_port_config_mix_ext     mix;     /* mix specific info */
+@@ -694,7 +696,7 @@ struct audio_port_device_ext {
+     audio_module_handle_t hw_module;    /* module the device is attached to */
+     audio_devices_t       type;         /* device type (e.g AUDIO_DEVICE_OUT_SPEAKER) */
+     char                  address[AUDIO_DEVICE_MAX_ADDRESS_LEN];
+-#ifndef AUDIO_NO_SYSTEM_DECLARATIONS
++#if !defined(AUDIO_NO_SYSTEM_DECLARATIONS) && !defined(AUDIO_NO_HAL_SYSTEM_PORT_FIELDS)
+     uint32_t              encapsulation_modes;
+     uint32_t              encapsulation_metadata_types;
+ #endif
+@@ -941,10 +943,12 @@ static inline bool audio_port_configs_are_equal(
+     }
+     return
+             lhs->config_mask == rhs->config_mask &&
++#if !defined(AUDIO_NO_SYSTEM_DECLARATIONS) && !defined(AUDIO_NO_HAL_SYSTEM_PORT_FIELDS)
+             ((lhs->config_mask & AUDIO_PORT_CONFIG_FLAGS) == 0 ||
+                     (audio_port_config_has_input_direction(lhs) ?
+                             lhs->flags.input == rhs->flags.input :
+                             lhs->flags.output == rhs->flags.output)) &&
++#endif
+             ((lhs->config_mask & AUDIO_PORT_CONFIG_SAMPLE_RATE) == 0 ||
+                     lhs->sample_rate == rhs->sample_rate) &&
+             ((lhs->config_mask & AUDIO_PORT_CONFIG_CHANNEL_MASK) == 0 ||
+@@ -1008,7 +1012,7 @@ static inline bool audio_ports_base_are_equal(const T* lhs, const T* rhs) {
+     case AUDIO_PORT_TYPE_NONE: break;
+     case AUDIO_PORT_TYPE_DEVICE:
+         if (
+-#ifndef AUDIO_NO_SYSTEM_DECLARATIONS
++#if !defined(AUDIO_NO_SYSTEM_DECLARATIONS) && !defined(AUDIO_NO_HAL_SYSTEM_PORT_FIELDS)
+                 lhs->ext.device.encapsulation_modes != rhs->ext.device.encapsulation_modes ||
+                 lhs->ext.device.encapsulation_metadata_types !=
+                         rhs->ext.device.encapsulation_metadata_types ||
+@@ -2023,7 +2027,7 @@ static inline bool audio_is_valid_audio_source(audio_source_t audioSource)
+     }
+ }
+ 
+-#ifndef AUDIO_NO_SYSTEM_DECLARATIONS
++#if !defined(AUDIO_NO_SYSTEM_DECLARATIONS) && !defined(AUDIO_NO_HAL_SYSTEM_PORT_FIELDS)
+ 
+ static inline bool audio_port_config_has_hw_av_sync(const struct audio_port_config *port_cfg) {
+     if (!(port_cfg->config_mask & AUDIO_PORT_CONFIG_FLAGS)) {

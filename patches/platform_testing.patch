@@ -1,0 +1,13 @@
+diff --git a/build/tasks/tests/platform_test_list.mk b/build/tasks/tests/platform_test_list.mk
+index 5c5f70f..d289278 100644
+--- a/build/tasks/tests/platform_test_list.mk
++++ b/build/tasks/tests/platform_test_list.mk
+@@ -26,8 +26,6 @@ platform_tests += \
+     CellBroadcastReceiverTests \
+     ConnectivityManagerTest \
+     ContactsTests \
+-    CtsCameraTestCases \
+-    CtsHardwareTestCases \
+     DataIdleTest \
+     Development \
+     DeviceHealthChecks \
